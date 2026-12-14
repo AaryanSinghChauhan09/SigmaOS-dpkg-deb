@@ -63,7 +63,7 @@ fn usage_err(msg: &str) -> DebToolError {
 struct Cli {
     command: String,
     positionals: Vec<String>,
-    showformat: String,
+    showformat: Option<String>,
     compression: Compression,
     level: Option<u32>,
     root_owner_group: bool,
@@ -92,10 +92,10 @@ fn parse_args(args: &[String]) -> Result<Cli, DebToolError> {
             "--root-owner-group" => cli.root_owner_group = true,
             "--showformat" => {
                 i += 1;
-                cli.showformat = args.get(i).cloned().unwrap_or_default();
+                cli.showformat = args.get(i).cloned();
             }
             s if s.starts_with("--showformat=") => {
-                cli.showformat = s["--showformat=".len()..].to_string();
+                cli.showformat = Some(s["--showformat=".len()..].to_string());
             }
             "--deb-format" => {
                 i += 1; // accepted; only 2.0 exists
@@ -229,7 +229,7 @@ fn run(cli: &Cli) -> Result<(), DebToolError> {
                 return Err(usage_err("--show needs a .deb filename argument"));
             }
             let deb = load(&pos[0])?;
-            print!("{}", d::show(&deb, &cli.showformat)?);
+            print!("{}", d::show(&deb, cli.showformat.as_deref())?);
         }
         "-e" | "--control" => {
             if pos.is_empty() {

@@ -813,139 +813,308 @@ pub fn info_components(
 // -f / --field and -W / --show
 // ---------------------------------------------------------------------------
 
-/// `dpkg-deb -f deb [fields…]`: raw field blocks (`Name: value` plus
-/// verbatim continuation lines). Missing fields are skipped silently.
+/// `dpkg-deb -f deb [fields…]`: `parsedb`-validated field output. No field
+/// arguments dumps the raw control file without parsing.
 pub fn field(deb: &DebArchive, fields: &[String]) -> Result<String, DebToolError> {
-    let tar = deb.control_tar_bytes()?;
-    let (_, data) = tar_file_bytes(&tar, "control")
-        .ok_or(DebToolError::Deb(DebError::MissingMember("control")))?;
-    let text = String::from_utf8_lossy(&data).to_string();
+    let text = control_text(deb)?;
     if fields.is_empty() {
         return Ok(text);
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out = String::new();
-    // dpkg-deb: a single requested field prints just its raw value;
-    // multiple fields print "Name: value" stanza blocks.
+    let path = temp_control_path();
+    let bin = parse_binary_control(&text, &path)?;
+    emit_bin_warnings(&bin, &path);
     let single = fields.len() == 1;
+    let mut out = String::new();
     for want in fields {
-        for (idx, line) in lines.iter().enumerate() {
-            let Some((name, _)) = line.split_once(':') else {
-                continue;
-            };
-            if !name.trim().eq_ignore_ascii_case(want) {
-                continue;
-            }
-            let colon = line.find(':').unwrap();
-            if single {
-                // Value only: text after "Name:" minus one leading space,
-                // then continuation lines verbatim.
-                let mut v = &line[colon + 1..];
-                if let Some(stripped) = v.strip_prefix(' ') {
-                    v = stripped;
-                }
-                out.push_str(v);
-                out.push('\n');
+        let f = bin.fields.iter().find(|f| {
+            if canonical_field(want).is_some() {
+                f.known && f.canon.eq_ignore_ascii_case(want)
             } else {
-                out.push_str(name.trim());
-                out.push_str(&line[name.len()..]);
+                f.file_name.eq_ignore_ascii_case(want)
+            }
+        });
+        let Some(f) = f else {
+            if single {
                 out.push('\n');
             }
-            for cont in lines.iter().skip(idx + 1) {
-                if cont.starts_with(' ') || cont.starts_with('\t') {
-                    out.push_str(cont);
-                    out.push('\n');
-                } else {
-                    break;
-                }
-            }
-            break;
+            continue;
+        };
+        let value = bin.field_display(f);
+        if single {
+            out.push_str(&value);
+            out.push('\n');
+        } else {
+            out.push_str(&f.canon);
+            out.push_str(": ");
+            out.push_str(&value);
+            out.push('\n');
         }
     }
     Ok(out)
 }
 
-/// Expand a dpkg `--showformat` template against a control stanza.
-pub fn expand_showformat(fmt: &str, stanza: &Stanza) -> String {
+/// A `--showformat` node: literal text or `${field;width}`.
+enum ShowNode {
+    Str(String),
+    Field { name: String, width: i64 },
+}
+
+/// `parsestring()`: `\n`, `\t`, `\r`, `\\` escapes; any other escaped char
+/// is emitted literally (backslash dropped). A trailing backslash at the
+/// end of the run consumes the following format char for output (the '$'
+/// of a `${` boundary) without affecting parsing, or is dropped at EOF.
+fn unescape_literal(run: &str, next: Option<u8>) -> String {
+    let b = run.as_bytes();
     let mut out = String::new();
-    let mut chars = fmt.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            },
-            '$' if chars.peek() == Some(&'{') => {
-                chars.next();
-                let mut name = String::new();
-                let mut depth = 1;
-                for c2 in chars.by_ref() {
-                    if c2 == '{' {
-                        depth += 1;
-                    } else if c2 == '}' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 1;
+            if i >= b.len() {
+                match next {
+                    Some(c) => {
+                        // The escaped char is emitted; for '$' this is the
+                        // field delimiter — output it literally.
+                        out.push(c as char);
                     }
-                    name.push(c2);
+                    None => {} // trailing backslash at EOF: dropped
                 }
-                out.push_str(&show_field(&name, stanza));
+                break;
             }
-            '$' if chars.peek() == Some(&'$') => {
-                chars.next();
-                out.push('$');
+            match b[i] {
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                b'r' => out.push('\r'),
+                b'\\' => out.push('\\'),
+                c => out.push(c as char),
             }
-            other => out.push(other),
+            i += 1;
+        } else {
+            // Copy the UTF-8 char verbatim.
+            let ch_len = utf8_len(b[i]);
+            out.push_str(&run[i..i + ch_len]);
+            i += ch_len;
         }
     }
     out
 }
 
-fn show_field(name: &str, s: &Stanza) -> String {
-    let pkg = s.get("Package").unwrap_or("");
-    let arch = s.get("Architecture").unwrap_or("");
-    let source = s
-        .get("Source")
-        .map(|v| v.split(' ').next().unwrap_or(v).to_string())
-        .unwrap_or_else(|| pkg.to_string());
-    match name {
-        "binary:Package" => {
-            if s.get("Multi-Arch") == Some("same") {
-                format!("{pkg}:{arch}")
-            } else {
-                pkg.to_string()
-            }
-        }
-        "binary:Version" => s.get("Version").unwrap_or("").to_string(),
-        "binary:Architecture" => arch.to_string(),
-        "binary:Description" => s.get("Description").unwrap_or("").to_string(),
-        "binary:Synonym" => String::new(),
-        "source:Package" => source,
-        "source:Version" => s.get("Version").unwrap_or("").to_string(),
-        // A .deb is not installed; db: fields are empty (matches dpkg-deb).
-        n if n.starts_with("db:") => String::new(),
-        _ => s.get(name).unwrap_or("").to_string(),
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else {
+        4
     }
 }
 
-/// `dpkg-deb -W deb`: default `${binary:Package}\t${binary:Version}\n`,
-/// or `--showformat` expansion.
-pub fn show(deb: &DebArchive, format: &str) -> Result<String, DebToolError> {
-    let stanza = control_stanza(deb)?;
-    let fmt = if format.is_empty() {
-        "${binary:Package}\t${binary:Version}\n".to_string()
+/// `strtol(base 0)` for field widths: skips blanks, optional sign,
+/// 0x-hex / 0-octal / decimal. Returns (value, bytes consumed).
+fn parse_width(spec: &str) -> Result<(i64, usize), String> {
+    let b = spec.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let digits_start = i;
+    let mut val: i128 = 0;
+    let mut overflow = false;
+    if i + 1 < b.len() && b[i] == b'0' && (b[i + 1] == b'x' || b[i + 1] == b'X') {
+        i += 2;
+        let hs = i;
+        while i < b.len() && b[i].is_ascii_hexdigit() {
+            val = val * 16 + (b[i] as char).to_digit(16).unwrap() as i128;
+            if val > i64::MAX as i128 {
+                overflow = true;
+            }
+            i += 1;
+        }
+        if i == hs {
+            // "0x" with no hex digits: strtol consumes just the "0".
+            val = 0;
+            i = digits_start + 1;
+        }
+    } else if i < b.len() && b[i] == b'0' {
+        i += 1;
+        while i < b.len() && (b'0'..=b'7').contains(&b[i]) {
+            val = val * 8 + (b[i] - b'0') as i128;
+            if val > i64::MAX as i128 {
+                overflow = true;
+            }
+            i += 1;
+        }
     } else {
-        format.to_string()
-    };
-    Ok(expand_showformat(&fmt, &stanza))
+        while i < b.len() && b[i].is_ascii_digit() {
+            val = val * 10 + (b[i] - b'0') as i128;
+            if val > i64::MAX as i128 {
+                overflow = true;
+            }
+            i += 1;
+        }
+    }
+    if i == digits_start && !(i > 0 && b[digits_start - 1] == b'0') {
+        // No digits consumed at all.
+        if digits_start == i {
+            return Ok((0, digits_start));
+        }
+    }
+    if neg {
+        val = -val;
+    }
+    if val < i32::MIN as i128 || val > i32::MAX as i128 || overflow {
+        return Err("field width is out of range".into());
+    }
+    Ok((val as i64, i))
+}
+
+/// `pkg_format_parse()`: split a showformat into literal/field nodes.
+fn parse_show_format(fmt: &str) -> Result<Vec<ShowNode>, String> {
+    let b = fmt.as_bytes();
+    let mut nodes = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        // Literal run: up to a '$' immediately followed by '{'.
+        let start = i;
+        let mut j = i;
+        loop {
+            while j < b.len() && b[j] != b'$' {
+                j += utf8_len(b[j]);
+            }
+            if j >= b.len() {
+                break;
+            }
+            if j + 1 < b.len() && b[j + 1] == b'{' {
+                break;
+            }
+            j += 1;
+        }
+        if j > start {
+            let next = if j < b.len() { Some(b[j]) } else { None };
+            nodes.push(ShowNode::Str(unescape_literal(&fmt[start..j], next)));
+        }
+        if j >= b.len() {
+            break;
+        }
+        // Field: '${' ... first '}'.
+        i = j + 2;
+        let Some(close) = fmt[i..].find('}') else {
+            return Err("missing closing brace".into());
+        };
+        let inner = &fmt[i..i + close];
+        i += close + 1;
+        let (name, width) = if let Some(semi) = inner.find(';') {
+            let wspec = &inner[semi + 1..];
+            let (w, used) = parse_width(wspec)?;
+            if used < wspec.len() {
+                let bad = wspec.as_bytes()[used] as char;
+                return Err(format!("invalid character '{bad}' in field width"));
+            }
+            (&inner[..semi], w)
+        } else {
+            (inner, 0)
+        };
+        nodes.push(ShowNode::Field {
+            name: name.to_string(),
+            width,
+        });
+    }
+    if nodes.is_empty() {
+        return Err("may not be empty string".into());
+    }
+    Ok(nodes)
+}
+
+/// Resolve a `${...}` spec to its value (`virtinfos` + fieldinfos + arbs).
+fn show_field_value(bin: &ParsedBin, spec: &str) -> Result<String, DebToolError> {
+    let lspec = spec.to_lowercase();
+    if let Some(rest) = lspec.strip_prefix("binary:") {
+        return Ok(match rest {
+            "package" => bin.qual_name(),
+            "synopsis" | "summary" => bin.synopsis(),
+            _ => String::new(),
+        });
+    }
+    if let Some(rest) = lspec.strip_prefix("source:") {
+        return Ok(match rest {
+            "package" => bin.source_name(),
+            "version" => {
+                let (v, _) = bin.source_version_detail().map_err(|(inner, raw)| {
+                    DebToolError::Control(format!(
+                        "version '{raw}' has bad syntax: {inner}"
+                    ))
+                })?;
+                v.as_ref().map(dpkg_version_string).unwrap_or_default()
+            }
+            "upstream-version" => {
+                let (v, _) = bin.source_version_detail().map_err(|(inner, raw)| {
+                    DebToolError::Control(format!(
+                        "version '{raw}' has bad syntax: {inner}"
+                    ))
+                })?;
+                v.as_ref().map(dpkg_version_upstream).unwrap_or_default()
+            }
+            _ => String::new(),
+        });
+    }
+    if lspec.starts_with("db:") || lspec.starts_with("db-fsys:") {
+        return Ok(String::new());
+    }
+    Ok(bin.value(spec).unwrap_or_default())
+}
+
+/// `pkg_format_item()`: width-formatted field output — `%*s` alignment
+/// (positive right, negative left) truncated to `abs(width)` bytes.
+fn format_width(value: &str, width: i64) -> String {
+    if width == 0 {
+        return value.to_string();
+    }
+    let w = width.unsigned_abs() as usize;
+    let mut s = value.as_bytes().to_vec();
+    if s.len() > w {
+        s.truncate(w);
+    }
+    let len = s.len();
+    let mut out = String::new();
+    if width > 0 && len < w {
+        out.push_str(&" ".repeat(w - len));
+    }
+    out.push_str(&String::from_utf8_lossy(&s));
+    if width < 0 && len < w {
+        out.push_str(&" ".repeat(w - len));
+    }
+    out
+}
+
+/// `dpkg-deb -W deb [--showformat FMT]`. `format == None` selects the
+/// default `${Package}\t${Version}\n`.
+pub fn show(deb: &DebArchive, format: Option<&str>) -> Result<String, DebToolError> {
+    let fmt = format.unwrap_or("${Package}\t${Version}\n");
+    // Real dpkg-deb parses the format before touching the archive.
+    let nodes = parse_show_format(fmt)
+        .map_err(|m| DebToolError::Control(format!("error in show format: {m}")))?;
+    let text = control_text(deb)?;
+    let path = temp_control_path();
+    let bin = parse_binary_control(&text, &path)?;
+    emit_bin_warnings(&bin, &path);
+    let mut out = String::new();
+    for node in &nodes {
+        match node {
+            ShowNode::Str(s) => out.push_str(s),
+            ShowNode::Field { name, width } => {
+                let v = show_field_value(&bin, name)?;
+                out.push_str(&format_width(&v, *width));
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1876,4 +2045,735 @@ fn write_dec(field: &mut [u8], value: u64, width: usize) {
     for b in &mut field[n..] {
         *b = b' ';
     }
+}
+
+// ==================== Debian control parser (parsedb subset) ====================
+//
+// Ports the semantics of dpkg's lib/dpkg/parse.c + parsehelp.c
+// `parseversion()` for `pdb_parse_binary` control files: field scanning,
+// duplicate detection, per-field validators, and verify-time warnings.
+
+/// A Debian version split per `parseversion(3)`.
+#[derive(Debug, Clone)]
+pub struct DpkgVersion {
+    pub epoch: u64,
+    pub version: String,
+    pub revision: String,
+}
+
+fn is_blank(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+/// `parseversion()` from dpkg parsehelp.c — returns the inner diagnostic
+/// (without the `version '%s' has bad syntax:` wrapper).
+fn parseversion(s: &str) -> Result<DpkgVersion, String> {
+    let b = s.as_bytes();
+    let mut start = 0usize;
+    while start < b.len() && is_blank(b[start]) {
+        start += 1;
+    }
+    let mut end = start;
+    while end < b.len() && !is_blank(b[end]) {
+        end += 1;
+    }
+    // Embedded-space check: only blanks may follow `end`.
+    let mut p = end;
+    while p < b.len() && is_blank(b[p]) {
+        p += 1;
+    }
+    let trimmed = &s[start..end];
+    if trimmed.is_empty() {
+        return Err("version string is empty".into());
+    }
+    if p < b.len() {
+        return Err("version string has embedded spaces".into());
+    }
+
+    // Epoch: strtol over the first ':'-containing prefix.
+    let mut rest = trimmed;
+    let mut epoch: u64 = 0;
+    if let Some(colon) = rest.find(':') {
+        // strtol: optional sign then digits.
+        let cb = rest.as_bytes();
+        let mut i = 0usize;
+        if i < cb.len() && (cb[i] == b'+' || cb[i] == b'-') {
+            i += 1;
+        }
+        let digits_start = i;
+        let mut val: i128 = 0;
+        let mut overflow = false;
+        while i < cb.len() && cb[i].is_ascii_digit() {
+            val = val * 10 + (cb[i] - b'0') as i128;
+            if val > i64::MAX as i128 {
+                overflow = true;
+            }
+            i += 1;
+        }
+        if i == digits_start {
+            return Err("epoch in version is empty".into());
+        }
+        if colon != i {
+            return Err("epoch in version is not number".into());
+        }
+        // sign handling: strtol consumed the sign as part of the number.
+        let negative = cb[0] == b'-';
+        if negative {
+            val = -val;
+        }
+        if val < 0 {
+            return Err("epoch in version is negative".into());
+        }
+        if val > i32::MAX as i128 || overflow {
+            return Err("epoch in version is too big".into());
+        }
+        epoch = val as u64;
+        rest = &rest[colon + 1..];
+        if rest.is_empty() {
+            return Err("nothing after colon in version number".into());
+        }
+    }
+
+    // `end` in C points into the original string; after the epoch strip the
+    // version spans up to the first blank — already handled by `trimmed`.
+    let mut version = rest.to_string();
+    let mut revision = String::new();
+    if let Some(hyphen) = version.rfind('-') {
+        revision = version[hyphen + 1..].to_string();
+        version.truncate(hyphen);
+        if revision.is_empty() {
+            return Err("revision number is empty".into());
+        }
+    }
+    if version.is_empty() {
+        return Err("version number is empty".into());
+    }
+    let vb = version.as_bytes();
+    if !vb[0].is_ascii_digit() {
+        return Err("version number does not start with digit".into());
+    }
+    for &c in &vb[1..] {
+        if !(c.is_ascii_alphanumeric() || b".-+~:".contains(&c)) {
+            return Err("invalid character in version number".into());
+        }
+    }
+    for &c in revision.as_bytes() {
+        if !(c.is_ascii_alphanumeric() || b".+~".contains(&c)) {
+            return Err("invalid character in revision number".into());
+        }
+    }
+    Ok(DpkgVersion {
+        epoch,
+        version,
+        revision,
+    })
+}
+
+/// `varbufversion(vb, v, vdew_nonambig)`: epoch shown only when nonzero or
+/// when version/revision contain ':' (disambiguation).
+fn dpkg_version_string(v: &DpkgVersion) -> String {
+    let mut out = String::new();
+    if v.epoch != 0 || v.version.contains(':') || v.revision.contains(':') {
+        out.push_str(&v.epoch.to_string());
+        out.push(':');
+    }
+    out.push_str(&v.version);
+    if !v.revision.is_empty() {
+        out.push('-');
+        out.push_str(&v.revision);
+    }
+    out
+}
+
+/// Upstream part only (for `source:Upstream-Version`).
+fn dpkg_version_upstream(v: &DpkgVersion) -> String {
+    v.version.clone()
+}
+
+/// Field names known to dpkg's `fieldinfos` table (binary control).
+const KNOWN_FIELDS: &[&str] = &[
+    "Package", "Essential", "Protected", "Status", "Priority", "Section",
+    "Installed-Size", "Origin", "Maintainer", "Bugs", "Architecture",
+    "Multi-Arch", "Source", "Version", "Config-Version", "Replaces",
+    "Provides", "Depends", "Pre-Depends", "Recommends", "Suggests",
+    "Breaks", "Conflicts", "Enhances", "Conffiles", "Filename", "Size",
+    "MD5sum", "MSDOS-Filename", "Description", "Triggers-Pending",
+    "Triggers-Awaited", "Recommended", "Optional", "Class", "Revision",
+    "Package-Revision", "Package_Revision",
+];
+
+const DEP_FIELDS: &[&str] = &[
+    "Replaces", "Provides", "Depends", "Pre-Depends", "Recommends",
+    "Suggests", "Breaks", "Conflicts", "Enhances",
+];
+
+fn canonical_field(name: &str) -> Option<&'static str> {
+    KNOWN_FIELDS
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(name))
+        .copied()
+}
+
+/// Dependency fields validated per dpkg's f_dependency: each alternative's
+/// `(relation version)` is checked with parseversion.
+fn check_dependency_field(
+    canon: &str,
+    value: &str,
+    filename: &str,
+    lno: usize,
+    pkg: &str,
+) -> Result<(), DebToolError> {
+    for dep in value.split(',') {
+        for alt in dep.split('|') {
+            let alt = alt.trim();
+            if alt.is_empty() {
+                continue;
+            }
+            // Dependency name: first token up to whitespace or '('.
+            let name_end = alt
+                .find(|c: char| c.is_whitespace() || c == '(')
+                .unwrap_or(alt.len());
+            let depname = &alt[..name_end];
+            // Find "( relation version )" groups.
+            let mut rest = alt;
+            while let Some(open) = rest.find('(') {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find(')') else {
+                    break;
+                };
+                let inner = after[..close].trim();
+                // Strip a leading relation operator.
+                let ver = inner
+                    .trim_start_matches("<<=")
+                    .trim_start_matches('=')
+                    .trim_start_matches(">>")
+                    .trim_start_matches('>')
+                    .trim_start_matches('<')
+                    .trim();
+                let ver = if inner.starts_with("<<") || inner.starts_with(">>") {
+                    ver
+                } else {
+                    ver
+                };
+                if !ver.is_empty() {
+                    if let Err(inner_msg) = parseversion(ver) {
+                        return Err(DebToolError::Control(format!(
+                            "parsing file '{filename}' near line {lno} package '{pkg}':\n \
+                             '{canon}' field, reference to '{depname}': \
+                             version '{ver}': {inner_msg}"
+                        )));
+                    }
+                }
+                rest = &after[close + 1..];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Conffiles field validator (f_conffiles): every value line must start
+/// with a space; entries are ` /path [md5] [obsolete|remove-on-upgrade]`.
+fn check_conffiles_field(
+    canon: &str,
+    value: &str,
+    filename: &str,
+    lno: usize,
+    pkg: &str,
+) -> Result<(), DebToolError> {
+    for line in value.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut chars = line.chars();
+        let c = chars.next().unwrap();
+        if c != ' ' {
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {lno} package '{pkg}':\n \
+                 value for '{canon}' field has line starting with non-space '{c}'"
+            )));
+        }
+        let body = line[1..].trim_end();
+        if body.is_empty() {
+            continue;
+        }
+        // Last word may be a flag; the word before it may be an md5 hash.
+        let mut words: Vec<&str> = body.split_whitespace().collect();
+        while let Some(last) = words.last() {
+            if *last == "obsolete" || *last == "remove-on-upgrade" {
+                words.pop();
+                continue;
+            }
+            break;
+        }
+        if let Some(last) = words.last() {
+            if last.len() == 32 && last.bytes().all(|b| b.is_ascii_hexdigit()) {
+                words.pop();
+            }
+        }
+        let path = words.first().copied().unwrap_or("");
+        if !path.starts_with('/') || path.len() < 2 {
+            let shown = &line[..line.len().min(250)];
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {lno} package '{pkg}':\n \
+                 value for '{canon}' field has malformed line '{shown}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// One parsed control field.
+#[derive(Debug)]
+pub struct BinField {
+    /// Name as written in the file (first-seen spelling).
+    pub file_name: String,
+    /// dpkg-canonical name for known fields, else the file spelling.
+    pub canon: String,
+    /// Raw unfolded value (continuation lines keep leading whitespace).
+    pub value: String,
+    /// 1-based line where the value ends.
+    pub end_line: usize,
+    /// Whether this is a dpkg-known field.
+    pub known: bool,
+}
+
+/// A parsed binary-package control file (`parsedb` with
+/// `pdb_parse_binary | pdb_ignore_archives` semantics).
+#[derive(Debug, Default)]
+pub struct ParsedBin {
+    pub fields: Vec<BinField>,
+    /// Lowercased package name (`Package` field, normalized).
+    pub name: String,
+    /// Raw `Version` field value.
+    pub version_raw: String,
+    /// Parsed `Version` (None if absent).
+    pub version: Option<DpkgVersion>,
+    /// Raw `Architecture` value.
+    pub arch: String,
+    /// Raw `Multi-Arch` value.
+    pub multiarch: String,
+    /// User-defined `Priority` value when not a known priority.
+    pub priority_other: Option<String>,
+    /// Parse/verify warnings: (line, has-package-name, message).
+    pub warnings: Vec<(usize, bool, String)>,
+    /// Line number used for verify-time diagnostics.
+    pub verify_line: usize,
+}
+
+impl ParsedBin {
+    /// Field lookup (case-insensitive), returning the display value:
+    /// `Package` is lowercased, `Version` is normalized, others raw.
+    pub fn value(&self, name: &str) -> Option<String> {
+        let canon = canonical_field(name);
+        for f in &self.fields {
+            if canon.is_some() {
+                if f.known && f.canon.eq_ignore_ascii_case(name) {
+                    return Some(self.field_display(f));
+                }
+            } else if f.file_name.eq_ignore_ascii_case(name) {
+                return Some(f.value.clone());
+            }
+        }
+        // Unknown requested name: match any field by file spelling.
+        if canon.is_none() {
+            return None;
+        }
+        None
+    }
+
+    pub fn field_display(&self, f: &BinField) -> String {
+        if f.canon.eq_ignore_ascii_case("Package") {
+            self.name.clone()
+        } else if f.canon.eq_ignore_ascii_case("Version") {
+            self.version
+                .as_ref()
+                .map(dpkg_version_string)
+                .unwrap_or_else(|| f.value.clone())
+        } else {
+            f.value.clone()
+        }
+    }
+
+    fn raw_field(&self, canon: &str) -> Option<&BinField> {
+        self.fields
+            .iter()
+            .find(|f| f.canon.eq_ignore_ascii_case(canon))
+    }
+
+    /// First line of `Description` (synopsis).
+    pub fn synopsis(&self) -> String {
+        self.raw_field("Description")
+            .map(|f| {
+                f.value
+                    .split('\n')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `pkgbin_name(pnaw_nonambig)`: name + `:arch` when Multi-Arch: same.
+    pub fn qual_name(&self) -> String {
+        if self.multiarch == "same" && !self.arch.is_empty() {
+            format!("{}:{}", self.name, self.arch)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// Source package name: `Source` up to first space, else package name.
+    pub fn source_name(&self) -> String {
+        if let Some(f) = self.raw_field("Source") {
+            let v = f.value.trim();
+            if !v.is_empty() {
+                let end = v.find(' ').unwrap_or(v.len());
+                return v[..end].to_string();
+            }
+        }
+        self.name.clone()
+    }
+
+    /// Source version: first `(...)` group of `Source` validated via
+    /// `parseversion` (normalized on success), else the binary `Version`.
+    /// Returns `(version, raw_parens_text)`; `Err((inner, raw))` carries
+    /// the parseversion diagnostic and the raw parens text for display.
+    pub fn source_version_detail(
+        &self,
+    ) -> Result<(Option<DpkgVersion>, String), (String, String)> {
+        if let Some(f) = self.raw_field("Source") {
+            let v = f.value.trim();
+            if let Some(open) = v.find('(') {
+                let after = &v[open + 1..];
+                if let Some(close) = after.find(')') {
+                    let inner = &after[..close];
+                    return match parseversion(inner) {
+                        Ok(dv) => Ok((Some(dv), inner.to_string())),
+                        Err(e) => Err((e, inner.to_string())),
+                    };
+                }
+            }
+        }
+        Ok((self.version.clone(), String::new()))
+    }
+}
+
+/// Parse a binary control file like `parsedb(pdb_parse_binary |
+/// pdb_ignore_archives)`. `filename` is used verbatim in diagnostics.
+pub fn parse_binary_control(text: &str, filename: &str) -> Result<ParsedBin, DebToolError> {
+    let mut bin = ParsedBin::default();
+    let lines: Vec<&str> = text.split('\n').collect();
+    // `split('\n')` on a trailing-newline file yields a phantom empty last
+    // element, so lines.len() equals dpkg's lno at verify time.
+    bin.verify_line = lines.len();
+
+    let mut i = 0usize;
+    // Skip leading blank lines.
+    while i < lines.len() && lines[i].is_empty() {
+        i += 1;
+    }
+    let mut seen_known: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut seen_user: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    while i < lines.len() {
+        let line = lines[i];
+        let lno = i + 1;
+        if line.trim().is_empty() {
+            break; // stanza separator
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            // Continuation without a field — dpkg reports empty field name.
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {lno}:\n empty field name"
+            )));
+        }
+        // Field name: up to blank or ':'.
+        let bytes = line.as_bytes();
+        let mut j = 0usize;
+        while j < bytes.len() && !is_blank(bytes[j]) && bytes[j] != b':' {
+            j += 1;
+        }
+        let name_raw = &line[..j];
+        if name_raw.is_empty() {
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {lno}:\n empty field name"
+            )));
+        }
+        if name_raw.starts_with('-') {
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {lno}:\n \
+                 field name '{name_raw}' cannot start with hyphen"
+            )));
+        }
+        // Skip blanks before ':'.
+        let mut k = j;
+        while k < bytes.len() && is_blank(bytes[k]) {
+            k += 1;
+        }
+        if k >= bytes.len() || bytes[k] != b':' {
+            if k < bytes.len() {
+                return Err(DebToolError::Control(format!(
+                    "parsing file '{filename}' near line {lno}:\n \
+                     field name '{name_raw}' must be followed by colon"
+                )));
+            }
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {lno}:\n \
+                 newline in field name '{name_raw}'"
+            )));
+        }
+        // Skip blanks after ':' on the same line.
+        let mut vstart = k + 1;
+        while vstart < bytes.len() && is_blank(bytes[vstart]) {
+            vstart += 1;
+        }
+        // Collect value: same-line remainder + verbatim continuation lines.
+        let mut value = String::new();
+        let mut end_line = lno;
+        let first_has_content = vstart < bytes.len();
+        if first_has_content {
+            value.push_str(&line[vstart..]);
+        } else {
+            value.push('\n');
+        }
+        i += 1;
+        while i < lines.len() {
+            let cl = lines[i];
+            if cl.starts_with(' ') || cl.starts_with('\t') {
+                value.push('\n');
+                value.push_str(cl);
+                end_line = i + 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        // Trim trailing whitespace (c_isspace on the value tail).
+        while value.ends_with(|c: char| c.is_whitespace()) {
+            value.pop();
+        }
+        if !first_has_content && value.starts_with('\n') && value.len() == 1 {
+            value.clear();
+        }
+        // If the first line was empty and there were no continuations the
+        // value is just "\n" → trimmed to empty already.
+
+        // Duplicate detection.
+        let canon = canonical_field(name_raw);
+        let known = canon.is_some();
+        let canon_name = canon.unwrap_or(name_raw).to_string();
+        let dup_key = name_raw.to_lowercase();
+        if known {
+            if !seen_known.insert(canon_name.to_lowercase()) {
+                return Err(DebToolError::Control(format!(
+                    "parsing file '{filename}' near line {end_line}{}:\n \
+                     duplicate value for '{canon_name}' field",
+                    pkg_part(&bin)
+                )));
+            }
+        } else {
+            if name_raw.len() < 2 {
+                return Err(DebToolError::Control(format!(
+                    "parsing file '{filename}' near line {end_line}{}:\n \
+                     user-defined field name '{name_raw}' too short",
+                    pkg_part(&bin)
+                )));
+            }
+            if !seen_user.insert(dup_key) {
+                return Err(DebToolError::Control(format!(
+                    "parsing file '{filename}' near line {end_line}{}:\n \
+                     duplicate value for user-defined field '{name_raw}'",
+                    pkg_part(&bin)
+                )));
+            }
+        }
+
+        // Field validators.
+        if canon_name.eq_ignore_ascii_case("Package") {
+            bin.name = value.to_lowercase();
+        } else if canon_name.eq_ignore_ascii_case("Version") {
+            match parseversion(&value) {
+                Ok(v) => bin.version = Some(v),
+                Err(inner) => {
+                    return Err(DebToolError::Control(format!(
+                        "parsing file '{filename}' near line {end_line}{}:\n \
+                         '{canon_name}' field value '{value}': {inner}",
+                        pkg_part(&bin)
+                    )));
+                }
+            }
+            bin.version_raw = value.clone();
+        } else if canon_name.eq_ignore_ascii_case("Architecture") {
+            bin.arch = value.clone();
+        } else if canon_name.eq_ignore_ascii_case("Multi-Arch") {
+            bin.multiarch = value.clone();
+        } else if canon_name.eq_ignore_ascii_case("Priority") {
+            let lv = value.to_lowercase();
+            if !["required", "important", "optional", "extra"]
+                .contains(&lv.as_str())
+            {
+                bin.priority_other = Some(value.clone());
+            }
+        } else if DEP_FIELDS
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&canon_name))
+        {
+            check_dependency_field(
+                &canon_name,
+                &value,
+                filename,
+                end_line,
+                &bin.qual_name(),
+            )?;
+        } else if canon_name.eq_ignore_ascii_case("Conffiles") {
+            check_conffiles_field(
+                &canon_name,
+                &value,
+                filename,
+                end_line,
+                &bin.qual_name(),
+            )?;
+        }
+
+        bin.fields.push(BinField {
+            file_name: name_raw.to_string(),
+            canon: canon_name,
+            value,
+            end_line,
+            known,
+        });
+    }
+
+    // ---- verify phase (pkg_parse_verify subset for binary packages) ----
+    let vl = bin.verify_line;
+    let pkg_display = if bin.name.is_empty() {
+        String::new()
+    } else {
+        format!(" package '{}'", bin.qual_name())
+    };
+    // Package: must have.
+    let pkg_field = bin.raw_field("Package");
+    match pkg_field {
+        None => {
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {vl}:\n missing 'Package' field"
+            )));
+        }
+        Some(f) if f.value.is_empty() => {
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {vl}{}:\n \
+                 empty value for 'Package' field",
+                pkg_display
+            )));
+        }
+        _ => {}
+    }
+    // Description / Maintainer: ensure (warnings).
+    for field in ["Description", "Maintainer"] {
+        match bin.raw_field(field) {
+            None => bin.warnings.push((
+                vl,
+                !bin.name.is_empty(),
+                format!("missing '{field}' field"),
+            )),
+            Some(f) if f.value.is_empty() => bin.warnings.push((
+                vl,
+                !bin.name.is_empty(),
+                format!("empty value for '{field}' field"),
+            )),
+            _ => {}
+        }
+    }
+    // Version: must have.
+    match bin.raw_field("Version") {
+        None => {
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {vl}{pkg_display}:\n \
+                 missing 'Version' field"
+            )));
+        }
+        Some(f) if f.value.is_empty() => {
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {vl}{pkg_display}:\n \
+                 empty value for 'Version' field"
+            )));
+        }
+        _ => {}
+    }
+    // Architecture: warnings only.
+    match bin.raw_field("Architecture") {
+        None => bin.warnings.push((
+            vl,
+            !bin.name.is_empty(),
+            "missing 'Architecture' field".into(),
+        )),
+        Some(f) if f.value.is_empty() => bin.warnings.push((
+            vl,
+            !bin.name.is_empty(),
+            "empty value for 'Architecture' field".into(),
+        )),
+        _ => {}
+    }
+    // Multi-Arch: same requires a real architecture.
+    if bin.multiarch == "same" {
+        let arch_state = bin.raw_field("Architecture").map(|f| f.value.as_str());
+        match arch_state {
+            None | Some("") => {
+                return Err(DebToolError::Control(format!(
+                    "parsing file '{filename}' near line {vl}{pkg_display}:\n \
+                     package has 'Multi-Arch: same' field but is missing architecture"
+                )));
+            }
+            Some("all") => {
+                return Err(DebToolError::Control(format!(
+                    "parsing file '{filename}' near line {vl}{pkg_display}:\n \
+                     package has 'Multi-Arch: same' field but is architecture 'all'"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(bin)
+}
+
+/// ` package '{name}'` fragment for parse diagnostics (empty when the
+/// package name is not yet known).
+fn pkg_part(bin: &ParsedBin) -> String {
+    if bin.name.is_empty() {
+        String::new()
+    } else {
+        format!(" package '{}'", bin.qual_name())
+    }
+}
+
+/// Emit collected parse warnings to stderr; returns the count.
+pub fn emit_bin_warnings(bin: &ParsedBin, filename: &str) -> usize {
+    let mut n = 0usize;
+    for (lno, has_pkg, msg) in &bin.warnings {
+        let pkg = if *has_pkg {
+            format!(" package '{}'", bin.qual_name())
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "dpkg-deb: warning: parsing file '{filename}' near line {lno}{pkg}:\n {msg}"
+        );
+        n += 1;
+    }
+    n
+}
+
+/// Control-file text of a `.deb` for parsedb consumers.
+pub fn control_text(deb: &DebArchive) -> Result<String, DebToolError> {
+    let tar = deb.control_tar_bytes()?;
+    let (_, data) = tar_file_bytes(&tar, "control")
+        .ok_or(DebToolError::Deb(DebError::MissingMember("control")))?;
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
+/// Tempdir-style control path used in `-f`/`-W` diagnostics.
+fn temp_control_path() -> String {
+    format!("{}/control", fake_tmpdir())
 }
