@@ -11,7 +11,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Implementation:** Rust crate — 2 source file(s), ~2256 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 0
-- **Last commit:** feat: dpkg-deb(1)-compatible .deb archive tool (2026-12-14)
+- **Last commit:** docs: add README.md per component contract (2026-12-14)
 - **Working tree:** clean
 
 ## Connection status
