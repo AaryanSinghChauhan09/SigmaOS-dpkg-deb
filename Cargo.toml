@@ -1,0 +1,25 @@
+[package]
+name = "sigmaos-dpkg-deb"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "dpkg-deb(1)-compatible .deb archive build/inspect/extract tool"
+
+[lib]
+name = "sigmaos_dpkg_deb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sigmaos-dpkg-deb"
+path = "src/main.rs"
+
+[dependencies]
+sigmaos_dpkg = { path = "../SigmaOS-dpkg" }
+flate2 = "1"
+tar = "0.4"
+xz2 = "0.1"
+zstd = "0.13"
+chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3"

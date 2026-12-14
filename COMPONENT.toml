@@ -1,0 +1,16 @@
+[component]
+name = "SigmaOS-dpkg-deb"
+tier = 2
+stability = "beta"
+language = "rust"
+description = "dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile ops, compression)"
+upstream = []
+
+[contract]
+provides = ["dpkg-deb", "sigmaos-dpkg-deb"]
+depends_on = ["sigmaos-dpkg"]
+
+[maturity]
+status = "Implemented"
+test_evidence = "cargo test; differential-tested vs dpkg-deb 1.22.6"
+next_milestone = "--compare, --deb-format 0.939000, --showformat field templates parity"
