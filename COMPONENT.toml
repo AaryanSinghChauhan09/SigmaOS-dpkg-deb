@@ -13,4 +13,4 @@ depends_on = ["sigmaos-dpkg"]
 [maturity]
 status = "Implemented"
 test_evidence = "cargo test; differential-tested vs dpkg-deb 1.22.6"
-next_milestone = "--compare, --deb-format 0.939000, --showformat field templates parity"
+next_milestone = "fuzz-harden control parser; track upstream dpkg-deb semantic changes"

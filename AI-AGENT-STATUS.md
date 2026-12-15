@@ -8,11 +8,11 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg-deb
 - **Description:** dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile ops, compression)
-- **Implementation:** Rust crate — 2 source file(s), ~2256 LOC
+- **Implementation:** Rust crate — 2 source file(s), ~3949 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 0
-- **Last commit:** docs: add README.md per component contract (2026-12-14)
-- **Working tree:** clean
+- **Last commit:** feat: dpkg-deb 1.22.x parse_stanza/-I parity and operand handling (2026-12-15)
+- **Working tree:** 1 uncommitted change(s)
 
 ## Connection status
 
