@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use sigmaos_dpkg_deb::{self as d, BuildOpts, Compression, DebToolError, ExtractOpts, Tarball};
+use sigmaos_dpkg_deb::{
+    self as d, BuildOpts, Compression, DebFormat, DebToolError, ExtractOpts, Tarball,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -65,18 +67,55 @@ struct Cli {
     positionals: Vec<String>,
     showformat: Option<String>,
     compression: Compression,
-    level: Option<u32>,
+    level: Option<i64>,
+    deb_format: DebFormat,
+    uniform_compression: bool,
+    strategy: Option<String>,
     root_owner_group: bool,
     nocheck: bool,
     verbose: bool,
     debug: bool,
 }
 
+impl Cli {
+    fn new() -> Self {
+        Cli {
+            uniform_compression: true,
+            ..Cli::default()
+        }
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<Cli, DebToolError> {
-    let mut cli = Cli::default();
+    let mut cli = Cli::new();
+    // Environment defaults are applied before option parsing; CLI flags
+    // override them (dpkg-deb main.c order).
+    if let Ok(v) = std::env::var("DPKG_DEB_COMPRESSOR_TYPE") {
+        if !v.is_empty() {
+            match compress_type_msg(&v) {
+                Ok(c) => cli.compression = c,
+                // badusage with a NULL cmdinfo prints "(null)".
+                Err(m) => return Err(DebToolError::Raw(format!("dpkg-deb: error: {m}\n\n(null)"))),
+            }
+        }
+    }
+    if let Ok(v) = std::env::var("DPKG_DEB_COMPRESSOR_LEVEL") {
+        if !v.is_empty() {
+            // parse_compress_level(): strtol, invalid → 0.
+            cli.level = Some(v.trim().parse::<i64>().unwrap_or(0));
+        }
+    }
     let mut i = 0;
+    // dpkg_options_parse stops option processing at the first non-option
+    // argument; everything after it is an operand.
+    let mut operands_done = false;
     while i < args.len() {
         let a = &args[i];
+        if operands_done {
+            cli.positionals.push(a.clone());
+            i += 1;
+            continue;
+        }
         match a.as_str() {
             "-h" | "--help" | "-?" => {
                 print!("{USAGE}");
@@ -90,44 +129,68 @@ fn parse_args(args: &[String]) -> Result<Cli, DebToolError> {
             "-D" | "--debug" => cli.debug = true,
             "--nocheck" => cli.nocheck = true,
             "--root-owner-group" => cli.root_owner_group = true,
+            "--uniform-compression" => cli.uniform_compression = true,
+            "--no-uniform-compression" => cli.uniform_compression = false,
             "--showformat" => {
                 i += 1;
-                cli.showformat = args.get(i).cloned();
+                match args.get(i) {
+                    Some(v) => cli.showformat = Some(v.clone()),
+                    None => return Err(usage_err("--showformat option takes a value")),
+                }
             }
             s if s.starts_with("--showformat=") => {
                 cli.showformat = Some(s["--showformat=".len()..].to_string());
             }
             "--deb-format" => {
-                i += 1; // accepted; only 2.0 exists
-                let _ = args.get(i);
+                i += 1;
+                match args.get(i) {
+                    Some(v) => set_deb_format(&mut cli, v)?,
+                    None => return Err(usage_err("--deb-format option takes a value")),
+                }
             }
-            s if s.starts_with("--deb-format=") => {}
+            s if s.starts_with("--deb-format=") => {
+                set_deb_format(&mut cli, &s["--deb-format=".len()..])?;
+            }
             "--threads-max" => {
                 i += 1;
-                let _ = args.get(i);
+                match args.get(i) {
+                    Some(v) => set_threads_max(v)?,
+                    None => return Err(usage_err("--threads-max option takes a value")),
+                }
             }
-            s if s.starts_with("--threads-max=") => {}
-            "--uniform-compression" => {}
-            "--no-uniform-compression" => {}
+            s if s.starts_with("--threads-max=") => {
+                set_threads_max(&s["--threads-max=".len()..])?;
+            }
             "-Z" => {
                 i += 1;
-                cli.compression = parse_compression(args.get(i).map(String::as_str).unwrap_or(""))?;
+                match args.get(i) {
+                    Some(v) => cli.compression = parse_compress_type(v)?,
+                    None => return Err(usage_err("-Z option takes a value")),
+                }
             }
             s if s.starts_with("-Z") => {
-                cli.compression = parse_compression(&s[2..])?;
+                cli.compression = parse_compress_type(&s[2..])?;
             }
             "-z" => {
                 i += 1;
-                cli.level = args.get(i).and_then(|v| v.parse().ok());
+                match args.get(i) {
+                    Some(v) => cli.level = Some(parse_compress_level_arg("-z", v)?),
+                    None => return Err(usage_err("-z option takes a value")),
+                }
             }
             s if s.starts_with("-z") && s.len() > 2 => {
-                cli.level = s[2..].parse().ok();
+                cli.level = Some(parse_compress_level_arg("-z", &s[2..])?);
             }
             "-S" => {
                 i += 1;
-                let _ = args.get(i); // strategy accepted, ignored
+                match args.get(i) {
+                    Some(v) => cli.strategy = Some(parse_strategy(v)?),
+                    None => return Err(usage_err("-S option takes a value")),
+                }
             }
-            s if s.starts_with("-S") => {}
+            s if s.starts_with("-S") && s.len() > 2 => {
+                cli.strategy = Some(parse_strategy(&s[2..])?);
+            }
             "-b" | "--build" | "-c" | "--contents" | "-I" | "--info" | "-W" | "--show" | "-f"
             | "--field" | "-e" | "--control" | "-x" | "--extract" | "-X" | "--vextract" | "-R"
             | "--raw-extract" | "--ctrl-tarfile" | "--fsys-tarfile" => {
@@ -139,29 +202,119 @@ fn parse_args(args: &[String]) -> Result<Cli, DebToolError> {
             }
             s if s.starts_with('-') && s.len() > 1 => {
                 return Err(DebToolError::Usage(format!(
-                    "dpkg-deb: error: unknown option {s}{HELP_TRAILER}"
+                    "unknown option {s}{HELP_TRAILER}"
                 )));
             }
-            _ => cli.positionals.push(a.clone()),
+            _ => {
+                cli.positionals.push(a.clone());
+                operands_done = true;
+            }
         }
         i += 1;
     }
+    validate_build_opts(&cli)?;
     Ok(cli)
 }
 
-fn parse_compression(s: &str) -> Result<Compression, DebToolError> {
+/// `parse_compress_type` core: returns the bare badusage message.
+fn compress_type_msg(s: &str) -> Result<Compression, String> {
     match s {
         "gzip" => Ok(Compression::Gzip),
         "xz" => Ok(Compression::Xz),
         "zstd" => Ok(Compression::Zstd),
         "none" => Ok(Compression::None),
-        "" => Err(DebToolError::Usage(
-            "dpkg-deb: error: compression type unspecified".into(),
-        )),
-        other => Err(DebToolError::Usage(format!(
-            "dpkg-deb: error: invalid compression type '{other}'"
+        "lzma" => Err("obsolete compression type 'lzma'; use xz instead".into()),
+        "bzip2" => Err("obsolete compression type 'bzip2'; use xz or gzip instead".into()),
+        other => Err(format!("unknown compression type '{other}'!")),
+    }
+}
+
+/// `set_compress_type`: badusage errors carry the help trailer.
+fn parse_compress_type(s: &str) -> Result<Compression, DebToolError> {
+    compress_type_msg(s).map_err(|m| usage_err(&m))
+}
+
+/// `set_deb_format`: badusage on parse errors and unknown versions.
+fn set_deb_format(cli: &mut Cli, value: &str) -> Result<(), DebToolError> {
+    match DebFormat::parse(value) {
+        Ok(Some(f)) => {
+            cli.deb_format = f;
+            Ok(())
+        }
+        Ok(None) => Err(usage_err(&format!("unknown deb format version: {value}"))),
+        Err(e) => Err(usage_err(&format!("invalid deb format version: {e}"))),
+    }
+}
+
+/// `--threads-max`: integer argument (value stored but unused — our
+/// compressors are single-threaded).
+fn set_threads_max(value: &str) -> Result<(), DebToolError> {
+    if value.parse::<i64>().is_err() {
+        return Err(usage_err(&format!(
+            "invalid integer for --threads-max: '{value}'"
+        )));
+    }
+    Ok(())
+}
+
+/// `-z` argument: digits only (`dpkg_options_parse_arg_int` rejects signs).
+fn parse_compress_level_arg(opt: &str, v: &str) -> Result<i64, DebToolError> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(usage_err(&format!("invalid integer for {opt}: '{v}'")));
+    }
+    v.parse::<i64>()
+        .map_err(|_| usage_err(&format!("invalid integer for {opt}: '{v}'")))
+}
+
+/// `compressor_get_strategy` global names.
+fn parse_strategy(v: &str) -> Result<String, DebToolError> {
+    match v {
+        "none" | "extreme" | "filtered" | "huffman" | "rle" | "fixed" => Ok(v.to_string()),
+        other => Err(usage_err(&format!(
+            "unknown compression strategy '{other}'!"
         ))),
     }
+}
+
+/// Post-parse `compressor_check_params` + format validation, mirroring
+/// dpkg-deb main() — runs for every command.
+fn validate_build_opts(cli: &Cli) -> Result<(), DebToolError> {
+    if !cli.uniform_compression && cli.deb_format == DebFormat::V0939 {
+        return Err(usage_err(
+            "unsupported deb format '0.939000' with non-uniform compression",
+        ));
+    }
+    // compressor_check_params: level range per codec.
+    if let Some(l) = cli.level {
+        let ok = match cli.compression {
+            Compression::Gzip | Compression::Xz => (-1..=9).contains(&l),
+            Compression::Zstd => (0..=22).contains(&l),
+            Compression::None => true,
+        };
+        if !ok {
+            return Err(usage_err(&format!(
+                "invalid compressor parameters: invalid compression level {l}"
+            )));
+        }
+    }
+    // Strategy must be supported by the selected compressor.
+    if let Some(st) = &cli.strategy {
+        if st != "none" {
+            let ok = match cli.compression {
+                Compression::Gzip => {
+                    matches!(st.as_str(), "filtered" | "huffman" | "rle" | "fixed")
+                }
+                Compression::Xz => st == "extreme",
+                _ => false,
+            };
+            if !ok {
+                return Err(usage_err(
+                    "invalid compressor parameters: unknown compression strategy",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn load(path: &str) -> Result<sigmaos_dpkg::DebArchive, DebToolError> {
@@ -179,24 +332,16 @@ fn run(cli: &Cli) -> Result<(), DebToolError> {
                 return Err(usage_err("--build takes at most two arguments"));
             }
             let dir = PathBuf::from(&pos[0]);
-            // Default output: <dir-with-trailing-slashes-stripped>.deb
-            // (literal concatenation — "." becomes "..deb").
-            let out_path = if pos.len() > 1 {
-                PathBuf::from(&pos[1])
-            } else {
-                let mut s = pos[0].clone();
-                while s.len() > 1 && s.ends_with('/') {
-                    s.pop();
-                }
-                PathBuf::from(format!("{s}.deb"))
-            };
+            let dest = pos.get(1).map(PathBuf::from);
             let opts = BuildOpts {
                 compression: cli.compression,
-                level: cli.level,
+                level: cli.level.and_then(|l| u32::try_from(l).ok()),
+                deb_format: cli.deb_format,
+                uniform_compression: cli.uniform_compression,
                 root_owner_group: cli.root_owner_group,
                 nocheck: cli.nocheck,
             };
-            let msg = d::build(&dir, &out_path, &opts)?;
+            let (_out, msg) = d::build(&dir, dest.as_deref(), &opts)?;
             println!("{msg}");
         }
         "-c" | "--contents" => {
@@ -342,13 +487,11 @@ fn run(cli: &Cli) -> Result<(), DebToolError> {
             std::io::stdout().write_all(&bytes)?;
         }
         "" => {
-            eprint!("{USAGE}");
-            return Err(DebToolError::Usage(String::new()));
+            return Err(usage_err("need an action option"));
         }
-        other => {
-            return Err(DebToolError::Usage(format!(
-                "dpkg-deb: error: unknown command '{other}'{HELP_TRAILER}"
-            )));
+        // Unreachable: cli.command is only set from known command tokens.
+        _ => {
+            return Err(usage_err("need an action option"));
         }
     }
     Ok(())
@@ -359,7 +502,11 @@ fn main() -> ExitCode {
     let cli = match parse_args(&args) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{e}");
+            match &e {
+                DebToolError::Raw(m) => eprintln!("{m}"),
+                DebToolError::Usage(m) if m.is_empty() => {}
+                _ => eprintln!("dpkg-deb: error: {e}"),
+            }
             return ExitCode::from(2);
         }
     };

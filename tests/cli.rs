@@ -22,11 +22,9 @@ fn make_deb() -> (tempfile::TempDir, PathBuf) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            pkg.join("usr/bin/sigtool"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        for f in ["DEBIAN/postinst", "usr/bin/sigtool"] {
+            fs::set_permissions(pkg.join(f), fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
     let deb = d.path().join("sigtest.deb");
     let out = bin()

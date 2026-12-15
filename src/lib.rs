@@ -448,12 +448,48 @@ pub fn contents(deb_path: &Path, deb: &DebArchive) -> Result<String, DebToolErro
 // -I / --info
 // ---------------------------------------------------------------------------
 
-/// Control-archive member listing line for `-I`:
-/// `{:>8} bytes, {:>5} lines   {:>1}  {name}` where the marker is `*` for
-/// executable files.
-fn info_member_line(size: u64, lines: usize, exec: bool, name: &str) -> String {
+/// `info_interpreter()` from dpkg-deb-info.c: returns the `#!…` string
+/// when the file starts with a shebang. The line count is always the
+/// total number of '\n' bytes (the interpreter scan cannot skip any).
+fn info_interpreter(data: &[u8]) -> Option<String> {
+    if data.len() < 2 || data[0] != b'#' || data[1] != b'!' {
+        return None;
+    }
+    let mut i = 2;
+    while i < data.len() && data[i] == b' ' {
+        i += 1;
+    }
+    let mut raw = vec![b'#', b'!'];
+    // il counts from 2; INTERPRETER_MAX is 1024.
+    while raw.len() < 1024 && i < data.len() && !c_isspace(data[i]) {
+        raw.push(data[i]);
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// One `-I` member line, matching info_list()'s two printf formats
+/// (`%-20.127s` / `%.127s` truncate at 127 bytes).
+fn info_member_line(
+    size: u64,
+    lines: usize,
+    exec: bool,
+    name: &str,
+    interp: Option<&str>,
+) -> String {
     let marker = if exec { "*" } else { " " };
-    format!("{size:>8} bytes, {lines:>5} lines   {marker}  {name}\n")
+    let trunc = |s: &str| -> String { s.chars().take(127).collect() };
+    match interp {
+        Some(it) => format!(
+            "{size:>8} bytes, {lines:>5} lines   {marker}  {:<20} {}\n",
+            trunc(name),
+            trunc(it)
+        ),
+        None => format!(
+            "{size:>8} bytes, {lines:>5} lines   {marker}  {}\n",
+            trunc(name)
+        ),
+    }
 }
 
 /// `dpkg-deb -I deb` → archive header + member listing + control contents.
@@ -485,25 +521,31 @@ pub fn info(
     let entries = tar_entries_full(&tar)?;
     let cfs = control_fs(&entries);
     let metas = tar_metas(&tar)?;
+    // scandir() + alphasort(): top-level members in byte-wise name order.
+    let mut names: Vec<String> = metas
+        .iter()
+        .map(|m| {
+            m.path
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string()
+        })
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+        .collect();
+    names.sort();
+    names.dedup();
     let mut list_failed = false;
-    for m in &metas {
-        // Top-level members only; directory entries lose their trailing '/'.
-        let name = m
-            .path
-            .trim_start_matches("./")
-            .trim_end_matches('/')
-            .to_string();
-        if name.is_empty() || name.contains('/') {
-            continue;
-        }
-        match resolve_cfile(&name, &cfs.files, &cfs.dirs, &cfs.links) {
+    for name in &names {
+        match resolve_cfile(name, &cfs.files, &cfs.dirs, &cfs.links) {
             VRes::File(e) => {
                 let lines = e.data.iter().filter(|&&b| b == b'\n').count();
+                let interp = info_interpreter(&e.data);
                 out.push_str(&info_member_line(
                     e.data.len() as u64,
                     lines,
-                    e.mode & 0o111 != 0,
-                    &name,
+                    e.mode & 0o100 != 0,
+                    name,
+                    interp.as_deref(),
                 ));
             }
             VRes::Dir => {
@@ -524,14 +566,15 @@ pub fn info(
             }
         }
     }
-    // Then the control file itself, each line indented one space. A stat
-    // failure above aborts before this point, like real dpkg-deb.
+    // Then the control file itself, each line indented one space, bytes
+    // verbatim; a stat failure above aborts before this point.
     if !list_failed {
         if let Some((_, data)) = tar_file_bytes(&tar, "control") {
-            let text = String::from_utf8_lossy(&data);
-            for line in text.lines() {
+            for chunk in data.split_inclusive(|&b| b == b'\n') {
                 out.push(' ');
-                out.push_str(line);
+                out.push_str(&String::from_utf8_lossy(chunk));
+            }
+            if !data.ends_with(b"\n") && !data.is_empty() {
                 out.push('\n');
             }
         }
@@ -871,13 +914,10 @@ fn unescape_literal(run: &str, next: Option<u8>) -> String {
         if b[i] == b'\\' {
             i += 1;
             if i >= b.len() {
-                match next {
-                    Some(c) => {
-                        // The escaped char is emitted; for '$' this is the
-                        // field delimiter — output it literally.
-                        out.push(c as char);
-                    }
-                    None => {} // trailing backslash at EOF: dropped
+                // The escaped char is emitted; for '$' this is the field
+                // delimiter — output it literally. At EOF it is dropped.
+                if let Some(c) = next {
+                    out.push(c as char);
                 }
                 break;
             }
@@ -1047,17 +1087,13 @@ fn show_field_value(bin: &ParsedBin, spec: &str) -> Result<String, DebToolError>
             "package" => bin.source_name(),
             "version" => {
                 let (v, _) = bin.source_version_detail().map_err(|(inner, raw)| {
-                    DebToolError::Control(format!(
-                        "version '{raw}' has bad syntax: {inner}"
-                    ))
+                    DebToolError::Control(format!("version '{raw}' has bad syntax: {inner}"))
                 })?;
                 v.as_ref().map(dpkg_version_string).unwrap_or_default()
             }
             "upstream-version" => {
                 let (v, _) = bin.source_version_detail().map_err(|(inner, raw)| {
-                    DebToolError::Control(format!(
-                        "version '{raw}' has bad syntax: {inner}"
-                    ))
+                    DebToolError::Control(format!("version '{raw}' has bad syntax: {inner}"))
                 })?;
                 v.as_ref().map(dpkg_version_upstream).unwrap_or_default()
             }
@@ -1318,13 +1354,77 @@ impl Compression {
     }
 }
 
+/// `.deb` archive format (`--deb-format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DebFormat {
+    /// `2.0` — ar archive with `debian-binary`, `control.tar.*`, `data.tar.*`.
+    #[default]
+    V2,
+    /// `0.939000` — legacy concatenated format.
+    V0939,
+}
+
+impl DebFormat {
+    /// `deb_version_parse()` + the known-version check from `set_deb_format`.
+    /// `Ok(Some)` = known format, `Ok(None)` = valid syntax but unknown
+    /// version, `Err` = the parse diagnostic.
+    pub fn parse(s: &str) -> Result<Option<Self>, String> {
+        let b = s.as_bytes();
+        let divlimit = i32::MAX as u64 / 10;
+        let modlimit = (i32::MAX % 10) as u64;
+        let mut i = 0usize;
+        let mut maj: u64 = 0;
+        while i < b.len() && b[i].is_ascii_digit() {
+            let ord = (b[i] - b'0') as u64;
+            if maj > divlimit || (maj == divlimit && ord > modlimit) {
+                return Err("format version with too big major component".into());
+            }
+            maj = maj * 10 + ord;
+            i += 1;
+        }
+        if i == 0 {
+            return Err("format version with empty major component".into());
+        }
+        if i >= b.len() || b[i] != b'.' {
+            return Err("format version has no dot".into());
+        }
+        i += 1;
+        let min_start = i;
+        let mut min: u64 = 0;
+        while i < b.len() && b[i].is_ascii_digit() {
+            let ord = (b[i] - b'0') as u64;
+            if min > divlimit || (min == divlimit && ord > modlimit) {
+                return Err("format version with too big minor component".into());
+            }
+            min = min * 10 + ord;
+            i += 1;
+        }
+        if i == min_start {
+            return Err("format version with empty minor component".into());
+        }
+        if i < b.len() {
+            return Err("format version followed by junk".into());
+        }
+        Ok(match (maj, min) {
+            (2, 0) => Some(Self::V2),
+            (0, 939000) => Some(Self::V0939),
+            _ => None,
+        })
+    }
+}
+
 /// Options for `build`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BuildOpts {
-    /// `-Z<type>` compression.
+    /// `-Z<type>` compression for the data member (and control when
+    /// uniform compression is on).
     pub compression: Compression,
     /// `-z<N>` level 0-9 (best-effort mapping per codec).
     pub level: Option<u32>,
+    /// `--deb-format`.
+    pub deb_format: DebFormat,
+    /// `--[no-]uniform-compression` (default on).
+    pub uniform_compression: bool,
     /// `--root-owner-group`: force uid/gid 0 and root/root names.
     pub root_owner_group: bool,
     /// `--nocheck`: skip control-file validation.
@@ -1399,115 +1499,231 @@ enum PayloadKind {
     Symlink,
 }
 
-/// `dpkg-deb -b <dir> [<deb>]`.
-pub fn build(dir: &Path, out: &Path, opts: &BuildOpts) -> Result<String, DebToolError> {
+/// `dpkg-deb -b <dir> [<deb>]` — returns `(output path, info message)`.
+/// `dest == None` selects `<dir>.deb`; a `dest` that is an existing
+/// directory selects `<dest>/<name>_<version>_<arch>.deb`.
+pub fn build(
+    dir: &Path,
+    dest: Option<&Path>,
+    opts: &BuildOpts,
+) -> Result<(PathBuf, String), DebToolError> {
     let debian = dir.join("DEBIAN");
     let control_path = debian.join("control");
-    let control_text = fs::read_to_string(&control_path).map_err(|e| {
-        DebToolError::Io(format!(
-            "failed to open package info file '{}' for reading: {}",
-            control_path.display(),
-            io_err_str(&e)
-        ))
-    })?;
-    let stanza = parse_stanzas(&control_text)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
+    let control_name = control_path.display().to_string();
 
-    // --- control validation (unless --nocheck) ---
-    // dpkg-deb order: Description + Maintainer warnings, then hard errors
-    // for missing Package/Version, then Architecture warning + error.
-    // Warnings go to stderr immediately so they precede any error.
-    let eof_line = control_text.lines().count() + 1;
-    let has_pkg = stanza.get("Package").is_some();
-    let pkgname = stanza.get("Package").unwrap_or("unknown package");
-    if !opts.nocheck {
-        for field in ["Description", "Maintainer"] {
-            if stanza.get(field).is_none() {
-                let pkg_part = if has_pkg {
-                    format!(" package '{pkgname}'")
-                } else {
-                    String::new()
-                };
-                eprintln!(
-                    "dpkg-deb: warning: parsing file '{}' near line {eof_line}{pkg_part}:\n missing '{field}' field",
-                    control_path.display()
-                );
+    // gen_dest_pathname(dir, dest): dest given + is a directory → None
+    // (deferred until the control file is parsed); dest absent → dir.deb.
+    let debar_opt: Option<PathBuf> = match dest {
+        None => Some(PathBuf::from(format!(
+            "{}.deb",
+            trim_slash_slashdot(&dir.to_string_lossy())
+        ))),
+        Some(d) => match fs::metadata(d) {
+            Ok(m) if m.is_dir() => None,
+            Ok(_) => Some(d.to_path_buf()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(d.to_path_buf()),
+            Err(e) => {
+                return Err(DebToolError::Control(format!(
+                    "unable to check for existence of archive '{}': {}",
+                    d.display(),
+                    io_err_str(&e)
+                )))
             }
-        }
-        if !has_pkg {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{}' near line {eof_line}:\n missing 'Package' field",
-                control_path.display()
-            )));
-        }
-        if stanza.get("Version").is_none() {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{}' near line {eof_line} package '{pkgname}':\n missing 'Version' field",
-                control_path.display()
-            )));
-        }
-        if stanza.get("Architecture").is_none() {
-            eprintln!(
-                "dpkg-deb: warning: parsing file '{}' near line {eof_line} package '{pkgname}':\n missing 'Architecture' field",
-                control_path.display()
-            );
-        }
-        if stanza.get("Architecture").unwrap_or("").trim().is_empty() {
+        },
+    };
+
+    let (debar, msg) = if opts.nocheck {
+        let Some(d) = debar_opt else {
             return Err(DebToolError::Control(
-                "package architecture is missing or empty".to_string(),
+                "target is directory - cannot skip control file check".into(),
+            ));
+        };
+        eprintln!("dpkg-deb: warning: not checking contents of control area");
+        let m = format!(
+            "dpkg-deb: building an unknown package in '{}'.",
+            d.display()
+        );
+        (d, m)
+    } else {
+        // check_ctrl_control: parsedb + name/arch/priority checks.
+        let bytes = fs::read(&control_path).map_err(|e| {
+            DebToolError::Io(format!(
+                "failed to open package info file '{}' for reading: {}",
+                control_name,
+                io_err_str(&e)
+            ))
+        })?;
+        let text = String::from_utf8_lossy(&bytes);
+        let bin = parse_binary_control(&text, &control_name)?;
+        let mut warns = emit_bin_warnings(&bin, &control_name);
+
+        // Package name charset (on the lowercased name).
+        if bin
+            .name
+            .bytes()
+            .any(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || b"+-.".contains(&c)))
+        {
+            return Err(DebToolError::Control(
+                "package name has characters that aren't lowercase alphanums or '-+.'".into(),
             ));
         }
-    } else {
-        eprintln!("dpkg-deb: warning: not checking contents of control area");
-    }
+        if bin.arch.is_empty() {
+            return Err(DebToolError::Control(
+                "package architecture is missing or empty".into(),
+            ));
+        }
+        if let Some(pv) = &bin.priority_other {
+            eprintln!(
+                "dpkg-deb: warning: '{control_name}' contains user-defined Priority value '{pv}'"
+            );
+            warns += 1;
+        }
 
-    // --- DEBIAN directory permission gate (runs after control checks) ---
-    check_control_dir_perms(&debian)?;
+        // check_ctrl_perms then check_conffiles.
+        check_ctrl_perms(&debian)?;
+        warns += check_conffiles(&debian, dir)?;
+
+        if warns > 0 {
+            let word = if warns == 1 { "warning" } else { "warnings" };
+            eprintln!("dpkg-deb: warning: ignoring {warns} {word} about the control file(s)");
+        }
+
+        let d = match debar_opt {
+            Some(d) => d,
+            // debar_opt is None only when dest named an existing directory.
+            None => gen_dest_from_pkg(dest.unwrap_or(dir), &bin),
+        };
+        let m = format!(
+            "dpkg-deb: building package '{}' in '{}'.",
+            bin.name,
+            d.display()
+        );
+        (d, m)
+    };
+
+    // SOURCE_DATE_EPOCH (or current time) stamps every tar member and the
+    // ar member headers.
+    let ts = source_date_epoch()?;
 
     // --- collect payload entries ---
     let maps = OwnerMaps::load();
     let mut payload = Vec::new();
-    collect_payload(dir, dir, &debian, &maps, opts, &mut payload)?;
+    collect_payload(dir, dir, &debian, &maps, opts, ts, &mut payload)?;
     payload.sort_by(|a, b| a.tar_path.cmp(&b.tar_path));
 
     // --- build control.tar ---
-    let control_tar = build_control_tar(&debian)?;
-    let data_tar = build_data_tar(dir, &payload, &maps, opts)?;
+    let mut control_tar = build_control_tar(&debian, ts)?;
+    let mut data_tar = build_data_tar(dir, &payload, &maps, opts, ts)?;
+    fix_tar_checksums(&mut control_tar);
+    fix_tar_checksums(&mut data_tar);
+    // GNU tar pads output to its default 20-record (10240-byte) blocking
+    // factor; the `tar` crate emits only the two zero end blocks.
+    for t in [&mut control_tar, &mut data_tar] {
+        let pad = (10240 - t.len() % 10240) % 10240;
+        t.resize(t.len() + pad, 0);
+    }
 
-    // --- compress ---
-    let ctrl_name = format!("control{}", opts.compression.suffix());
-    let data_name = format!("data{}", opts.compression.suffix());
-    let ctrl_member = compress_tar(&control_tar, opts.compression, opts.level)?;
-    let data_member = compress_tar(&data_tar, opts.compression, opts.level)?;
+    // --- compress: control uses uniform params or deb0 gzip; data uses
+    // the selected compressor (forced to gzip deb0 params for 0.939000). ---
+    let (ctrl_comp, data_comp) = match opts.deb_format {
+        DebFormat::V0939 => (Compression::Gzip, Compression::Gzip),
+        DebFormat::V2 if opts.uniform_compression => (opts.compression, opts.compression),
+        DebFormat::V2 => (Compression::Gzip, opts.compression),
+    };
+    let ctrl_member = compress_tar(&control_tar, ctrl_comp, opts.level)?;
+    let data_member = compress_tar(&data_tar, data_comp, opts.level)?;
 
-    // --- write ar archive ---
+    // --- write the archive ---
     let mut deb = Vec::new();
-    deb.extend_from_slice(b"!<arch>\n");
-    ar_member(&mut deb, "debian-binary", b"2.0\n");
-    ar_member(&mut deb, &ctrl_name, &ctrl_member);
-    ar_member(&mut deb, &data_name, &data_member);
+    match opts.deb_format {
+        DebFormat::V2 => {
+            deb.extend_from_slice(b"!<arch>\n");
+            ar_member(&mut deb, "debian-binary", b"2.0\n", ts);
+            let ctrl_name = format!("control{}", ctrl_comp.suffix());
+            let data_name = format!("data{}", data_comp.suffix());
+            ar_member(&mut deb, &ctrl_name, &ctrl_member, ts);
+            ar_member(&mut deb, &data_name, &data_member, ts);
+        }
+        DebFormat::V0939 => {
+            // Legacy format: "0.939000\n<size>\n" header, then the
+            // compressed control tar, then the compressed data tar — no ar
+            // member headers at all.
+            // %-8s of "0.939000" is exactly 8 chars — no padding.
+            let head = format!("0.939000\n{}\n", ctrl_member.len());
+            deb.extend_from_slice(head.as_bytes());
+            deb.extend_from_slice(&ctrl_member);
+            deb.extend_from_slice(&data_member);
+        }
+    }
 
-    if let Some(parent) = out.parent() {
+    if let Some(parent) = debar.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(out, &deb)?;
-    let msg = if opts.nocheck && !has_pkg {
-        format!(
-            "dpkg-deb: building an unknown package in '{}'.",
-            out.display()
-        )
-    } else {
-        format!(
-            "dpkg-deb: building package '{}' in '{}'.",
-            pkgname,
-            out.display()
-        )
+    fs::write(&debar, &deb)?;
+    Ok((debar, msg))
+}
+
+/// `path_trim_slash_slashdot`: strip trailing slashes and a trailing "/.".
+fn trim_slash_slashdot(s: &str) -> String {
+    let mut out = s.trim_end_matches('/').to_string();
+    while out.ends_with("/.") {
+        out.truncate(out.len() - 2);
+        out = out.trim_end_matches('/').to_string();
+    }
+    out
+}
+
+/// `gen_dest_pathname_from_pkg`: `<dir>/<name>_<version>_<arch>.deb` with
+/// the epoch suppressed (`vdew_never`).
+fn gen_dest_from_pkg(dir: &Path, bin: &ParsedBin) -> PathBuf {
+    let version = bin
+        .version
+        .as_ref()
+        .map(|v| {
+            let mut s = String::new();
+            s.push_str(&v.version);
+            if !v.revision.is_empty() {
+                s.push('-');
+                s.push_str(&v.revision);
+            }
+            s
+        })
+        .unwrap_or_default();
+    dir.join(format!("{}_{}_{}.deb", bin.name, version, bin.arch))
+}
+
+/// `SOURCE_DATE_EPOCH` → build timestamp (seconds), else now.
+fn source_date_epoch() -> Result<u64, DebToolError> {
+    let Some(v) = std::env::var_os("SOURCE_DATE_EPOCH") else {
+        return Ok(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0));
     };
-    Ok(msg)
+    let s = v.to_string_lossy().to_string();
+    // strtoimax: skip leading blanks, optional sign, digits, then NUL.
+    let t = s.trim_start_matches(|c: char| c.is_whitespace());
+    match t.parse::<i64>() {
+        Ok(n) if n >= 0 => Ok(n as u64),
+        Ok(_) => Ok(0), // negative timestamps clamp like --clamp-mtime
+        Err(_) => {
+            // strtoimax sets errno only for ERANGE; a numeric-but-huge
+            // value gets the strerror suffix, junk gets the plain form.
+            let body = t.trim_start_matches(['+', '-']);
+            let numeric = !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit());
+            if numeric {
+                Err(DebToolError::Control(format!(
+                    "unable to parse timestamp '{s}': Numerical result out of range"
+                )))
+            } else {
+                Err(DebToolError::Control(format!(
+                    "unable to parse timestamp '{s}'"
+                )))
+            }
+        }
+    }
 }
 
 /// Recursively collect payload files, skipping the `DEBIAN/` directory.
@@ -1517,6 +1733,7 @@ fn collect_payload(
     debian: &Path,
     maps: &OwnerMaps,
     opts: &BuildOpts,
+    ts: u64,
     out: &mut Vec<PayloadEntry>,
 ) -> Result<(), DebToolError> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
@@ -1541,12 +1758,8 @@ fn collect_payload(
         } else {
             owner_of(&meta, maps)
         };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        // `--mtime @<SOURCE_DATE_EPOCH|now>` stamps every member.
+        let mtime = ts as i64;
         if ft.is_symlink() {
             let target = fs::read_link(&path)?;
             out.push(PayloadEntry {
@@ -1562,7 +1775,7 @@ fn collect_payload(
                 link_target: target.to_string_lossy().to_string(),
             });
         } else if ft.is_dir() {
-            collect_payload(root, &path, debian, maps, opts, out)?;
+            collect_payload(root, &path, debian, maps, opts, ts, out)?;
             out.push(PayloadEntry {
                 tar_path,
                 fs_path: path,
@@ -1641,19 +1854,205 @@ fn owner_of(meta: &fs::Metadata, maps: &OwnerMaps) -> (u32, u32, String, String)
     }
 }
 
-/// Reject a `DEBIAN/` directory whose permission bits are outside the range
-/// dpkg-deb accepts (owner write, group r-x, other exactly r-x).
-fn check_control_dir_perms(debian: &Path) -> Result<(), DebToolError> {
+/// `check_ctrl_perms()`: DEBIAN dir must satisfy `(mode & 07757) == 0755`,
+/// and maintainer scripts must be plain files/symlinks with
+/// `(mode & 07557) == 0555`.
+fn check_ctrl_perms(ctrldir: &Path) -> Result<(), DebToolError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(debian)?.permissions().mode() & 0o777;
-        let ok = mode & 0o200 != 0 && mode & 0o050 == 0o050 && mode & 0o007 == 0o005;
-        if !ok {
+        let meta = fs::symlink_metadata(ctrldir).map_err(|e| {
+            DebToolError::Io(format!(
+                "unable to stat control directory: {}",
+                io_err_str(&e)
+            ))
+        })?;
+        if !meta.is_dir() {
+            return Err(DebToolError::Control(
+                "control directory is not a directory".into(),
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o7757 != 0o755 {
             return Err(DebToolError::Control(format!(
                 "control directory has bad permissions {mode:03o} (must be >=0755 and <=0775)"
             )));
         }
+        for script in ["preinst", "postinst", "prerm", "postrm", "config"] {
+            let p = ctrldir.join(script);
+            match fs::symlink_metadata(&p) {
+                Ok(m) => {
+                    let ft = m.file_type();
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if !ft.is_file() {
+                        return Err(DebToolError::Control(format!(
+                            "maintainer script '{script}' is not a plain file or symlink"
+                        )));
+                    }
+                    let smode = m.permissions().mode() & 0o7777;
+                    if smode & 0o7557 != 0o0555 {
+                        return Err(DebToolError::Control(format!(
+                            "maintainer script '{script}' has bad permissions {smode:03o} (must be >=0555 and <=0775)"
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(DebToolError::Io(format!(
+                        "maintainer script '{script}' is not stattable: {}",
+                        io_err_str(&e)
+                    )))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// C `c_isspace` on a byte.
+fn c_isspace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// `check_conffiles()`: validate `DEBIAN/conffiles` lines against the
+/// package root. Returns the number of warnings emitted.
+fn check_conffiles(ctrldir: &Path, rootdir: &Path) -> Result<usize, DebToolError> {
+    let path = ctrldir.join("conffiles");
+    let data = match fs::read(&path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(DebToolError::Io(format!(
+                "error opening conffiles file: {}",
+                io_err_str(&e)
+            )))
+        }
+    };
+    let root = rootdir.to_string_lossy().to_string();
+    let mut warns = 0usize;
+    let mut seen: Vec<String> = Vec::new();
+
+    // fgets(buf, MAXCONFFILENAME+1) chunking: each "line" is at most 1000
+    // bytes including the newline; an overlong chunk errors out.
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let nl = data[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i + 1)
+            .unwrap_or(data.len());
+        let end = nl.min(pos + 1000);
+        let chunk = &data[pos..end];
+        pos = end;
+        // The chunk must end with '\n' (fgets semantics).
+        if chunk.last() != Some(&b'\n') {
+            let shown = String::from_utf8_lossy(chunk);
+            return Err(DebToolError::Control(format!(
+                "conffile name '{shown}' is too long, or missing final newline"
+            )));
+        }
+        let line = String::from_utf8_lossy(&chunk[..chunk.len() - 1]).into_owned();
+        process_conffile_line(&line, &root, &mut seen, &mut warns)?;
+    }
+    Ok(warns)
+}
+
+fn process_conffile_line(
+    mut name: &str,
+    root: &str,
+    seen: &mut Vec<String>,
+    warns: &mut usize,
+) -> Result<(), DebToolError> {
+    let bytes = name.as_bytes();
+    if !bytes.is_empty() && c_isspace(bytes[0]) {
+        // Skip leading whitespace for the diagnostic.
+        let trimmed = name.trim_start_matches(|c: char| c.is_ascii() && c_isspace(c as u8));
+        if trimmed.is_empty() {
+            return Err(DebToolError::Control(
+                "empty and whitespace-only lines are not allowed in conffiles".into(),
+            ));
+        }
+        return Err(DebToolError::Control(format!(
+            "line with conffile filename '{trimmed}' has leading white spaces"
+        )));
+    }
+
+    let mut remove_on_upgrade = false;
+    if !name.starts_with('/') {
+        // First space separates flag from pathname.
+        if let Some(sp) = name.find(' ') {
+            let flag = &name[..sp];
+            let after = &name[sp + 1..];
+            if !after.is_empty() && !after.starts_with('/') {
+                return Err(DebToolError::Control(format!(
+                    "conffile name '{after}' is not an absolute pathname"
+                )));
+            }
+            if after.is_empty() {
+                return Err(DebToolError::Control(format!(
+                    "conffile name missing after flag '{flag}'"
+                )));
+            }
+            name = after;
+            if flag == "remove-on-upgrade" {
+                remove_on_upgrade = true;
+            } else {
+                return Err(DebToolError::Control(format!(
+                    "unknown flag '{flag}' for conffile '{name}'"
+                )));
+            }
+        } else {
+            return Err(DebToolError::Control(format!(
+                "conffile name '{name}' is not an absolute pathname"
+            )));
+        }
+    }
+
+    // lstat(rootdir + conffilename) — plain string concatenation.
+    let fs_path = PathBuf::from(format!("{root}{name}"));
+    match fs::symlink_metadata(&fs_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let nb = name.as_bytes();
+            if nb.len() > 1 && c_isspace(nb[nb.len() - 1]) {
+                eprintln!(
+                    "dpkg-deb: warning: conffile filename '{name}' contains trailing white spaces"
+                );
+                *warns += 1;
+            }
+            if !remove_on_upgrade {
+                let shown: String = name.chars().take(250).collect();
+                return Err(DebToolError::Control(format!(
+                    "conffile '{shown}' does not appear in package"
+                )));
+            }
+        }
+        Err(e) => {
+            let shown: String = name.chars().take(250).collect();
+            return Err(DebToolError::Io(format!(
+                "conffile '{shown}' is not stattable: {}",
+                io_err_str(&e)
+            )));
+        }
+        Ok(m) => {
+            if remove_on_upgrade {
+                return Err(DebToolError::Control(format!(
+                    "conffile '{name}' is present but is requested to be removed"
+                )));
+            }
+            if !m.file_type().is_file() {
+                eprintln!("dpkg-deb: warning: conffile '{name}' is not a plain file");
+                *warns += 1;
+            }
+        }
+    }
+
+    if seen.iter().any(|s| s == name) {
+        eprintln!("dpkg-deb: warning: conffile name '{name}' is duplicated");
+        *warns += 1;
+    } else {
+        seen.push(name.to_string());
     }
     Ok(())
 }
@@ -1666,14 +2065,6 @@ fn control_member_mode(mode: u32) -> u32 {
     } else {
         0o644
     }
-}
-
-fn fs_mtime(meta: &fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// Fill a fixed-width tar header field, truncating over-long values.
@@ -1797,19 +2188,15 @@ fn collect_control_entries(
 
 /// Build `control.tar` bytes: a recursive tar of `DEBIAN/` — `./` root entry
 /// plus `./<name>` members, all owned by root:root with normalized modes.
-fn build_control_tar(debian: &Path) -> Result<Vec<u8>, DebToolError> {
+fn build_control_tar(debian: &Path, ts: u64) -> Result<Vec<u8>, DebToolError> {
     let mut builder = tar::Builder::new(Vec::new());
 
     // Root "./" entry mirrors the DEBIAN directory itself.
     let dmeta = fs::symlink_metadata(debian)?;
     let dmode = dmeta.permissions().mode_for_tar() & 0o7777;
     {
-        let mut header = control_header(
-            tar::EntryType::Directory,
-            control_member_mode(dmode),
-            0,
-            fs_mtime(&dmeta),
-        );
+        let mut header =
+            control_header(tar::EntryType::Directory, control_member_mode(dmode), 0, ts);
         tar_append(&mut builder, &mut header, "./", None, io::empty())?;
     }
 
@@ -1825,18 +2212,14 @@ fn build_control_tar(debian: &Path) -> Result<Vec<u8>, DebToolError> {
                     tar::EntryType::Directory,
                     control_member_mode(fsmode),
                     0,
-                    fs_mtime(&meta),
+                    ts,
                 );
                 tar_append(&mut builder, &mut header, &e.tar_name, None, io::empty())?;
             }
             PayloadKind::Symlink => {
                 let target = fs::read_link(&e.path)?;
-                let mut header = control_header(
-                    tar::EntryType::Symlink,
-                    control_member_mode(fsmode),
-                    0,
-                    fs_mtime(&meta),
-                );
+                let mut header =
+                    control_header(tar::EntryType::Symlink, control_member_mode(fsmode), 0, ts);
                 tar_append(
                     &mut builder,
                     &mut header,
@@ -1851,7 +2234,7 @@ fn build_control_tar(debian: &Path) -> Result<Vec<u8>, DebToolError> {
                     tar::EntryType::Regular,
                     control_member_mode(fsmode),
                     data.len() as u64,
-                    fs_mtime(&meta),
+                    ts,
                 );
                 tar_append(&mut builder, &mut header, &e.tar_name, None, &data[..])?;
             }
@@ -1867,6 +2250,7 @@ fn build_data_tar(
     payload: &[PayloadEntry],
     maps: &OwnerMaps,
     opts: &BuildOpts,
+    ts: u64,
 ) -> Result<Vec<u8>, DebToolError> {
     let mut builder = tar::Builder::new(Vec::new());
     // "./" root entry mirrors the package directory's own metadata.
@@ -1884,7 +2268,7 @@ fn build_data_tar(
         rgid,
         &runame,
         &rgname,
-        fs_mtime(&rmeta) as i64,
+        ts as i64,
     )?;
     // dpkg-deb writes data.tar with symlinks deferred: all non-symlink
     // members sorted by name, then all symlinks sorted by name.
@@ -1978,6 +2362,54 @@ fn append_dir_entry_full(
     tar_append(builder, &mut header, path, None, io::empty())
 }
 
+/// Rewrite every tar header checksum to the GNU format used by tar(1) and
+/// dpkg-deb: six octal digits, NUL, space. The `tar` crate emits seven
+/// digits + NUL, which is legal but not byte-identical.
+fn fix_tar_checksums(tar: &mut [u8]) {
+    let mut pos = 0usize;
+    while pos + 512 <= tar.len() {
+        let block = &tar[pos..pos + 512];
+        if block.iter().all(|&b| b == 0) {
+            break; // end-of-archive zero padding
+        }
+        // Size field: octal ASCII at [124..136].
+        let size = parse_octal_field(&block[124..136]);
+        // Chksum = sum of header bytes with the chksum field as spaces.
+        let mut sum: u64 = 0;
+        for (i, &b) in block.iter().enumerate() {
+            sum += if (148..156).contains(&i) {
+                b' ' as u64
+            } else {
+                b as u64
+            };
+        }
+        let s = format!("{sum:06o}");
+        let sb = s.as_bytes();
+        tar[pos + 148..pos + 154].copy_from_slice(&sb[..6.min(sb.len())]);
+        tar[pos + 154] = 0;
+        tar[pos + 155] = b' ';
+        let data_len = size.div_ceil(512) * 512;
+        pos += 512 + data_len as usize;
+    }
+}
+
+fn parse_octal_field(field: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &b in field {
+        if b == 0 || b == b' ' {
+            if v > 0 {
+                break;
+            }
+            continue;
+        }
+        if !(b'0'..=b'7').contains(&b) {
+            break;
+        }
+        v = v * 8 + (b - b'0') as u64;
+    }
+    v
+}
+
 /// Compress a tar stream per `-Z`/`-z` options.
 fn compress_tar(
     tar: &[u8],
@@ -2002,14 +2434,26 @@ fn compress_tar(
             Ok(out)
         }
         Compression::Zstd => {
-            let lvl = level.unwrap_or(3).clamp(1, 22) as i32;
-            zstd::stream::encode_all(tar, lvl).map_err(|e| DebToolError::Io(e.to_string()))
+            // Match dpkg's zstd compressor: pledged source size (content
+            // size field) + XXH64 frame checksum.
+            let lvl = level.unwrap_or(3).clamp(0, 22) as i32;
+            let mut raw = zstd::stream::raw::Encoder::new(lvl)
+                .map_err(|e| DebToolError::Io(e.to_string()))?;
+            use zstd::zstd_safe::CParameter;
+            raw.set_parameter(CParameter::ContentSizeFlag(true))
+                .and_then(|_| raw.set_parameter(CParameter::ChecksumFlag(true)))
+                .and_then(|_| raw.set_pledged_src_size(Some(tar.len() as u64)))
+                .map_err(|e| DebToolError::Io(e.to_string()))?;
+            let mut enc = zstd::stream::write::Encoder::with_encoder(Vec::new(), raw);
+            use std::io::Write as _;
+            enc.write_all(tar)?;
+            enc.finish().map_err(|e| DebToolError::Io(e.to_string()))
         }
     }
 }
 
 /// Write one `ar` member (60-byte header + data + pad).
-fn ar_member(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+fn ar_member(out: &mut Vec<u8>, name: &str, data: &[u8], mtime: u64) {
     let mut header = [0u8; 60];
     // dpkg-deb's ar writer space-pads the 16-byte name field (no '/' suffix)
     // and stamps members with the current time. All member names this tool
@@ -2019,14 +2463,16 @@ fn ar_member(out: &mut Vec<u8>, name: &str, data: &[u8]) {
     for b in &mut header[nb.len().min(16)..16] {
         *b = b' ';
     }
-    let mtime = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     write_dec(&mut header[16..28], mtime, 12);
     write_dec(&mut header[28..34], 0, 6); // uid
     write_dec(&mut header[34..40], 0, 6); // gid
-    write_dec(&mut header[40..48], 0o100644, 8); // mode
+                                          // Mode is written in octal like dpkg_ar's %-8lo format.
+    let mode_s = format!("{:o}", 0o100644);
+    let mb = mode_s.as_bytes();
+    header[40..40 + mb.len()].copy_from_slice(mb);
+    for b in &mut header[40 + mb.len()..48] {
+        *b = b' ';
+    }
     write_dec(&mut header[48..58], data.len() as u64, 10);
     header[58] = b'`';
     header[59] = b'\n';
@@ -2063,6 +2509,37 @@ pub struct DpkgVersion {
 
 fn is_blank(c: u8) -> bool {
     c == b' ' || c == b'\t'
+}
+
+fn is_c_space_char(c: char) -> bool {
+    c.is_ascii() && c_isspace(c as u8)
+}
+
+/// `pkg_name_is_illegal()` from parsehelp.c — package-name legality for
+/// the `Package` field (and dependency names).
+fn pkg_name_is_illegal(p: &str) -> Option<String> {
+    let b = p.as_bytes();
+    if b.is_empty() {
+        return Some("may not be empty string".into());
+    }
+    if !b[0].is_ascii_alphanumeric() {
+        return Some("must start with an alphanumeric character".into());
+    }
+    for &c in &b[1..] {
+        if !(c.is_ascii_alphanumeric() || matches!(c, b'-' | b'+' | b'.' | b'_')) {
+            return Some(format!(
+                "character '{}' not allowed (only letters, digits and characters '-+._')",
+                c as char
+            ));
+        }
+    }
+    None
+}
+
+/// A line starts a value continuation when its first char is c_isspace
+/// (a '\n' cannot appear inside a `split('\n')` element).
+fn starts_field_sep(s: &str) -> bool {
+    s.chars().next().is_some_and(is_c_space_char)
 }
 
 /// `parseversion()` from dpkg parsehelp.c — returns the inner diagnostic
@@ -2192,19 +2669,56 @@ fn dpkg_version_upstream(v: &DpkgVersion) -> String {
 
 /// Field names known to dpkg's `fieldinfos` table (binary control).
 const KNOWN_FIELDS: &[&str] = &[
-    "Package", "Essential", "Protected", "Status", "Priority", "Section",
-    "Installed-Size", "Origin", "Maintainer", "Bugs", "Architecture",
-    "Multi-Arch", "Source", "Version", "Config-Version", "Replaces",
-    "Provides", "Depends", "Pre-Depends", "Recommends", "Suggests",
-    "Breaks", "Conflicts", "Enhances", "Conffiles", "Filename", "Size",
-    "MD5sum", "MSDOS-Filename", "Description", "Triggers-Pending",
-    "Triggers-Awaited", "Recommended", "Optional", "Class", "Revision",
-    "Package-Revision", "Package_Revision",
+    "Package",
+    "Essential",
+    "Protected",
+    "Status",
+    "Priority",
+    "Section",
+    "Installed-Size",
+    "Origin",
+    "Maintainer",
+    "Bugs",
+    "Architecture",
+    "Multi-Arch",
+    "Source",
+    "Version",
+    "Config-Version",
+    "Replaces",
+    "Provides",
+    "Depends",
+    "Pre-Depends",
+    "Recommends",
+    "Suggests",
+    "Breaks",
+    "Conflicts",
+    "Enhances",
+    "Conffiles",
+    "Filename",
+    "Size",
+    "MD5sum",
+    "MSDOS-Filename",
+    "Description",
+    "Triggers-Pending",
+    "Triggers-Awaited",
+    "Recommended",
+    "Optional",
+    "Class",
+    "Revision",
+    "Package-Revision",
+    "Package_Revision",
 ];
 
 const DEP_FIELDS: &[&str] = &[
-    "Replaces", "Provides", "Depends", "Pre-Depends", "Recommends",
-    "Suggests", "Breaks", "Conflicts", "Enhances",
+    "Replaces",
+    "Provides",
+    "Depends",
+    "Pre-Depends",
+    "Recommends",
+    "Suggests",
+    "Breaks",
+    "Conflicts",
+    "Enhances",
 ];
 
 fn canonical_field(name: &str) -> Option<&'static str> {
@@ -2250,11 +2764,6 @@ fn check_dependency_field(
                     .trim_start_matches('>')
                     .trim_start_matches('<')
                     .trim();
-                let ver = if inner.starts_with("<<") || inner.starts_with(">>") {
-                    ver
-                } else {
-                    ver
-                };
                 if !ver.is_empty() {
                     if let Err(inner_msg) = parseversion(ver) {
                         return Err(DebToolError::Control(format!(
@@ -2375,9 +2884,7 @@ impl ParsedBin {
             }
         }
         // Unknown requested name: match any field by file spelling.
-        if canon.is_none() {
-            return None;
-        }
+        canon?;
         None
     }
 
@@ -2403,13 +2910,7 @@ impl ParsedBin {
     /// First line of `Description` (synopsis).
     pub fn synopsis(&self) -> String {
         self.raw_field("Description")
-            .map(|f| {
-                f.value
-                    .split('\n')
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
-            })
+            .map(|f| f.value.split('\n').next().unwrap_or("").to_string())
             .unwrap_or_default()
     }
 
@@ -2438,9 +2939,7 @@ impl ParsedBin {
     /// `parseversion` (normalized on success), else the binary `Version`.
     /// Returns `(version, raw_parens_text)`; `Err((inner, raw))` carries
     /// the parseversion diagnostic and the raw parens text for display.
-    pub fn source_version_detail(
-        &self,
-    ) -> Result<(Option<DpkgVersion>, String), (String, String)> {
+    pub fn source_version_detail(&self) -> Result<(Option<DpkgVersion>, String), (String, String)> {
         if let Some(f) = self.raw_field("Source") {
             let v = f.value.trim();
             if let Some(open) = v.find('(') {
@@ -2458,80 +2957,201 @@ impl ParsedBin {
     }
 }
 
+/// Diagnostic for the unterminated final line of a control file, mirroring
+/// the EOF branches of `parse_stanza()` in lib/dpkg/parse.c. `k`-style
+/// helpers reproduce the "consumed char leaves the parser at EOF" checks:
+/// a single remaining byte is consumed by `parse_getc()` and then
+/// `parse_at_eof()` is true.
+fn eof_line_error(line: &str, filename: &str, i: usize, bin: &ParsedBin) -> DebToolError {
+    let pkg = pkg_part(bin);
+    let err = |msg: String| {
+        DebToolError::Control(format!(
+            "parsing file '{filename}' near line {i}{pkg}:\n {msg}"
+        ))
+    };
+    let bytes = line.as_bytes();
+    // Field-name scan: stops at c_isspace or ':'.
+    let mut j = 0usize;
+    while j < bytes.len() && !c_isspace(bytes[j]) && bytes[j] != b':' {
+        j += 1;
+    }
+    if j == 0 {
+        // First char is ':' (c_isspace would have made it a continuation).
+        return err("empty field name".into());
+    }
+    if j == bytes.len() {
+        // Pure name running into EOF: the unterminated terminator is not
+        // counted, so the reported name loses its last byte.
+        let name_raw = &line[..j];
+        if name_raw.starts_with('-') {
+            return err(format!("field name '{name_raw}' cannot start with hyphen"));
+        }
+        let shown = String::from_utf8_lossy(&bytes[..j.saturating_sub(1)]);
+        return err(format!("end of file after field name '{shown}'"));
+    }
+    let name_raw = &line[..j];
+    if name_raw.starts_with('-') {
+        return err(format!("field name '{name_raw}' cannot start with hyphen"));
+    }
+    // Skip blanks before ':'; `k` lands on the first non-space byte.
+    let mut k = j;
+    while k < bytes.len() && c_isspace(bytes[k]) {
+        k += 1;
+    }
+    // The byte at k (or its absence) is consumed by parse_getc(); EOF
+    // follows when nothing or a single byte remains.
+    if k >= bytes.len() || k == bytes.len() - 1 {
+        return err(format!("end of file after field name '{name_raw}'"));
+    }
+    if bytes[k] != b':' {
+        return err(format!("field name '{name_raw}' must be followed by colon"));
+    }
+    // After ':': skip blanks; EOF-before-value when ≤1 byte remains.
+    let mut m = k + 1;
+    while m < bytes.len() && c_isspace(bytes[m]) {
+        m += 1;
+    }
+    if m >= bytes.len() || m == bytes.len() - 1 {
+        err(format!(
+            "end of file before value of field '{name_raw}' (missing final newline)"
+        ))
+    } else {
+        err(format!(
+            "end of file during value of field '{name_raw}' (missing final newline)"
+        ))
+    }
+}
+
 /// Parse a binary control file like `parsedb(pdb_parse_binary |
 /// pdb_ignore_archives)`. `filename` is used verbatim in diagnostics.
 pub fn parse_binary_control(text: &str, filename: &str) -> Result<ParsedBin, DebToolError> {
     let mut bin = ParsedBin::default();
     let lines: Vec<&str> = text.split('\n').collect();
     // `split('\n')` on a trailing-newline file yields a phantom empty last
-    // element, so lines.len() equals dpkg's lno at verify time.
-    bin.verify_line = lines.len();
+    // element. `ps->lno` counts consumed '\n' characters; for content on
+    // line index i that equals i, and after a field completes it equals
+    // the index of its last line plus one. parse_stanza() counts the
+    // final field's '\n' twice when the file ends right after it
+    // (c == '\n' at stanza end).
+    let nl = text.bytes().filter(|&b| b == b'\n').count();
+    bin.verify_line = nl + usize::from(text.ends_with('\n') && !text.ends_with("\n\n"));
+    // Index of the unterminated last line when the file lacks a final
+    // newline; parse_stanza() reports EOF errors for it.
+    let eof_idx = if text.is_empty() || text.ends_with('\n') {
+        usize::MAX
+    } else {
+        lines.len() - 1
+    };
+    // Index of the last content line; consuming its terminating '\n' (or
+    // hitting EOF on an unterminated line) leaves the parser at end of
+    // file, which changes name-scanning diagnostics.
+    let last_idx = if text.is_empty() {
+        usize::MAX
+    } else if text.ends_with('\n') {
+        lines.len().saturating_sub(2)
+    } else {
+        lines.len() - 1
+    };
 
     let mut i = 0usize;
-    // Skip leading blank lines.
+    // Skip leading blank lines (only truly empty lines — a whitespace-only
+    // line is a field-name error, not a separator).
     while i < lines.len() && lines[i].is_empty() {
         i += 1;
     }
-    let mut seen_known: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    let mut seen_user: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut seen_known: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_user: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     while i < lines.len() {
         let line = lines[i];
-        let lno = i + 1;
-        if line.trim().is_empty() {
+        // ps->lno while scanning line i equals i (one '\n' per prior line).
+        if line.is_empty() {
             break; // stanza separator
         }
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if i == eof_idx {
+            // A lone trailing byte is consumed as the previous field's
+            // break character; the EOF check then ends the stanza, so the
+            // byte is silently ignored.
+            if line.len() == 1 {
+                break;
+            }
+            // Unterminated last line: parse_stanza() reports the EOF state
+            // reached while scanning it.
+            return Err(eof_line_error(line, filename, i, &bin));
+        }
+        if starts_field_sep(line) {
             // Continuation without a field — dpkg reports empty field name.
             return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {lno}:\n empty field name"
+                "parsing file '{filename}' near line {i}{}:\n empty field name",
+                pkg_part(&bin)
             )));
         }
-        // Field name: up to blank or ':'.
+        // Field name: up to c_isspace or ':'.
         let bytes = line.as_bytes();
         let mut j = 0usize;
-        while j < bytes.len() && !is_blank(bytes[j]) && bytes[j] != b':' {
+        while j < bytes.len() && !c_isspace(bytes[j]) && bytes[j] != b':' {
             j += 1;
         }
         let name_raw = &line[..j];
         if name_raw.is_empty() {
             return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {lno}:\n empty field name"
+                "parsing file '{filename}' near line {i}{}:\n empty field name",
+                pkg_part(&bin)
             )));
         }
         if name_raw.starts_with('-') {
             return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {lno}:\n \
-                 field name '{name_raw}' cannot start with hyphen"
+                "parsing file '{filename}' near line {i}{}:\n \
+                 field name '{name_raw}' cannot start with hyphen",
+                pkg_part(&bin)
             )));
         }
-        // Skip blanks before ':'.
+        // Skip c_isspace before ':' (a '\n' cannot appear inside a line).
         let mut k = j;
-        while k < bytes.len() && is_blank(bytes[k]) {
+        while k < bytes.len() && c_isspace(bytes[k]) {
             k += 1;
         }
         if k >= bytes.len() || bytes[k] != b':' {
             if k < bytes.len() {
                 return Err(DebToolError::Control(format!(
-                    "parsing file '{filename}' near line {lno}:\n \
-                     field name '{name_raw}' must be followed by colon"
+                    "parsing file '{filename}' near line {i}{}:\n \
+                     field name '{name_raw}' must be followed by colon",
+                    pkg_part(&bin)
+                )));
+            }
+            // Name followed only by blanks, no colon. If this is the last
+            // content line the terminating '\n' leaves the parser at EOF.
+            if i == last_idx {
+                return Err(DebToolError::Control(format!(
+                    "parsing file '{filename}' near line {i}{}:\n \
+                     end of file after field name '{name_raw}'",
+                    pkg_part(&bin)
                 )));
             }
             return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {lno}:\n \
-                 newline in field name '{name_raw}'"
+                "parsing file '{filename}' near line {i}{}:\n \
+                 newline in field name '{name_raw}'",
+                pkg_part(&bin)
             )));
         }
-        // Skip blanks after ':' on the same line.
+        // Skip c_isspace after ':' on the same line.
         let mut vstart = k + 1;
-        while vstart < bytes.len() && is_blank(bytes[vstart]) {
+        while vstart < bytes.len() && c_isspace(bytes[vstart]) {
             vstart += 1;
+        }
+        // A final `Field:` line leaves the parser at EOF right after the
+        // value-skip loop — "end of file before value".
+        if i == last_idx && vstart >= bytes.len() {
+            return Err(DebToolError::Control(format!(
+                "parsing file '{filename}' near line {i}{}:\n \
+                 end of file before value of field '{name_raw}' \
+                 (missing final newline)",
+                pkg_part(&bin)
+            )));
         }
         // Collect value: same-line remainder + verbatim continuation lines.
         let mut value = String::new();
-        let mut end_line = lno;
+        let mut end_line = i + 1;
         let first_has_content = vstart < bytes.len();
         if first_has_content {
             value.push_str(&line[vstart..]);
@@ -2541,7 +3161,29 @@ pub fn parse_binary_control(text: &str, filename: &str) -> Result<ParsedBin, Deb
         i += 1;
         while i < lines.len() {
             let cl = lines[i];
-            if cl.starts_with(' ') || cl.starts_with('\t') {
+            if starts_field_sep(cl) {
+                if i == eof_idx {
+                    if cl.len() == 1 {
+                        // Lone trailing byte: consumed as the break char,
+                        // EOF ends the value and the stanza.
+                        break;
+                    }
+                    return Err(DebToolError::Control(format!(
+                        "parsing file '{filename}' near line {i}{}:\n \
+                         end of file during value of field '{name_raw}' \
+                         (missing final newline)",
+                        pkg_part(&bin)
+                    )));
+                }
+                if cl.chars().all(is_c_space_char) {
+                    // Whitespace-only continuation line: blank_line stays
+                    // set when its '\n' is reached.
+                    return Err(DebToolError::Control(format!(
+                        "parsing file '{filename}' near line {i}{}:\n \
+                         blank line in value of field '{name_raw}'",
+                        pkg_part(&bin)
+                    )));
+                }
                 value.push('\n');
                 value.push_str(cl);
                 end_line = i + 1;
@@ -2550,8 +3192,8 @@ pub fn parse_binary_control(text: &str, filename: &str) -> Result<ParsedBin, Deb
                 break;
             }
         }
-        // Trim trailing whitespace (c_isspace on the value tail).
-        while value.ends_with(|c: char| c.is_whitespace()) {
+        // Trim trailing c_isspace (the final '\n' and trailing blanks).
+        while value.ends_with(is_c_space_char) {
             value.pop();
         }
         if !first_has_content && value.starts_with('\n') && value.len() == 1 {
@@ -2592,14 +3234,23 @@ pub fn parse_binary_control(text: &str, filename: &str) -> Result<ParsedBin, Deb
 
         // Field validators.
         if canon_name.eq_ignore_ascii_case("Package") {
+            // f_name(): pkg_name_is_illegal() before the name is recorded,
+            // so diagnostics carry no `package '…'` part yet.
+            if let Some(reason) = pkg_name_is_illegal(&value) {
+                return Err(DebToolError::Control(format!(
+                    "parsing file '{filename}' near line {end_line}:\n \
+                     invalid package name in '{canon_name}' field: {reason}"
+                )));
+            }
             bin.name = value.to_lowercase();
         } else if canon_name.eq_ignore_ascii_case("Version") {
             match parseversion(&value) {
                 Ok(v) => bin.version = Some(v),
                 Err(inner) => {
+                    let vshow: String = value.chars().take(250).collect();
                     return Err(DebToolError::Control(format!(
                         "parsing file '{filename}' near line {end_line}{}:\n \
-                         '{canon_name}' field value '{value}': {inner}",
+                         '{canon_name}' field value '{vshow}': {inner}",
                         pkg_part(&bin)
                     )));
                 }
@@ -2611,30 +3262,16 @@ pub fn parse_binary_control(text: &str, filename: &str) -> Result<ParsedBin, Deb
             bin.multiarch = value.clone();
         } else if canon_name.eq_ignore_ascii_case("Priority") {
             let lv = value.to_lowercase();
-            if !["required", "important", "optional", "extra"]
-                .contains(&lv.as_str())
-            {
+            if !["required", "important", "optional", "extra"].contains(&lv.as_str()) {
                 bin.priority_other = Some(value.clone());
             }
         } else if DEP_FIELDS
             .iter()
             .any(|d| d.eq_ignore_ascii_case(&canon_name))
         {
-            check_dependency_field(
-                &canon_name,
-                &value,
-                filename,
-                end_line,
-                &bin.qual_name(),
-            )?;
+            check_dependency_field(&canon_name, &value, filename, end_line, &bin.qual_name())?;
         } else if canon_name.eq_ignore_ascii_case("Conffiles") {
-            check_conffiles_field(
-                &canon_name,
-                &value,
-                filename,
-                end_line,
-                &bin.qual_name(),
-            )?;
+            check_conffiles_field(&canon_name, &value, filename, end_line, &bin.qual_name())?;
         }
 
         bin.fields.push(BinField {
@@ -2673,11 +3310,10 @@ pub fn parse_binary_control(text: &str, filename: &str) -> Result<ParsedBin, Deb
     // Description / Maintainer: ensure (warnings).
     for field in ["Description", "Maintainer"] {
         match bin.raw_field(field) {
-            None => bin.warnings.push((
-                vl,
-                !bin.name.is_empty(),
-                format!("missing '{field}' field"),
-            )),
+            None => {
+                bin.warnings
+                    .push((vl, !bin.name.is_empty(), format!("missing '{field}' field")))
+            }
             Some(f) if f.value.is_empty() => bin.warnings.push((
                 vl,
                 !bin.name.is_empty(),
@@ -2757,9 +3393,7 @@ pub fn emit_bin_warnings(bin: &ParsedBin, filename: &str) -> usize {
         } else {
             String::new()
         };
-        eprintln!(
-            "dpkg-deb: warning: parsing file '{filename}' near line {lno}{pkg}:\n {msg}"
-        );
+        eprintln!("dpkg-deb: warning: parsing file '{filename}' near line {lno}{pkg}:\n {msg}");
         n += 1;
     }
     n
