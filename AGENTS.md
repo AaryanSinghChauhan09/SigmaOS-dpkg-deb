@@ -38,3 +38,7 @@ cargo fmt --check
 - `-c` listing replicates GNU tar `-tvf` column algorithm (running-max
   ugswidth/datewidth, per-field owner fallback, escape quoting).
 - Depends on `sigmaos-dpkg` (`../SigmaOS-dpkg`) for `ar` archive parsing.
+
+## Repository Skill
+
+- Read `.agents/skills/sigmaos-dpkg-deb-maintenance/SKILL.md` before changing code, tests, manifests, or documentation.
