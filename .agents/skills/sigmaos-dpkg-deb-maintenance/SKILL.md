@@ -1,6 +1,6 @@
 ---
 name: sigmaos-dpkg-deb-maintenance
-description: Maintain SigmaOS-dpkg-deb (system): dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile ops, compression)
+description: "Maintain SigmaOS-dpkg-deb (system): dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile ops, compression)"
 ---
 
 # SigmaOS-dpkg-deb Maintenance & Parity Skill
