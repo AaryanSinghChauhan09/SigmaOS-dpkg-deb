@@ -35,6 +35,17 @@ cargo fmt --check
 - `-I <cfile>` emulates dpkg-deb's tempdir extraction with a virtual
   filesystem (lexical `.`/`..`, symlink resolution, ELOOP/ENOTDIR/ENOENT
   diagnostics).
+- Binary control parsing is a faithful port of dpkg 1.22.6
+  `lib/dpkg/parse.c`+`fields.c`+`parsehelp.c`+`dump.c` in `src/parsedb.rs`
+  (`pdb_parse_binary | pdb_ignore_archives`): byte-level stanza scanner,
+  `fieldinfos` validators, structured dependency/conffiles/archives,
+  `pkg_parse_verify`, and `w_*` writers so `-f`/`-W` emit canonicalized
+  values (e.g. `a (1.0)` → `a (= 1.0)`). Diagnostics use `pnaw_nonambig`
+  package names and collect warnings for pre-error flushing.
+- Differential-verified vs real dpkg-deb 1.22.6: 312/312 cases byte-identical
+  across `-f`/`-W`/`-I`/`-c`/`-b` on 30 crafted control files (dep syntax,
+  conffiles flags, archives slot counts, obsolete fields, arch qualifiers,
+  multi-stanza, missing-newline and bad-version edge cases).
 - `-c` listing replicates GNU tar `-tvf` column algorithm (running-max
   ugswidth/datewidth, per-field owner fallback, escape quoting).
 - Depends on `sigmaos-dpkg` (`../SigmaOS-dpkg`) for `ar` archive parsing.

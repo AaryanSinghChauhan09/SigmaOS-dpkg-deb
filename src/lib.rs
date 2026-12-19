@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 
 use sigmaos_dpkg::{DebArchive, DebError};
 
+pub mod parsedb;
+
 /// Errors produced by dpkg-deb operations.
 #[derive(Debug)]
 pub enum DebToolError {
@@ -866,30 +868,26 @@ pub fn field(deb: &DebArchive, fields: &[String]) -> Result<String, DebToolError
     let path = temp_control_path();
     let bin = parse_binary_control(&text, &path)?;
     emit_bin_warnings(&bin, &path);
-    let single = fields.len() == 1;
+    // fw_printheader iff more than one field was requested.
+    let header = fields.len() > 1;
     let mut out = String::new();
     for want in fields {
-        let f = bin.fields.iter().find(|f| {
-            if canonical_field(want).is_some() {
-                f.known && f.canon.eq_ignore_ascii_case(want)
+        let mut buf = String::new();
+        if let Some(fip) = parsedb::find_field_info(want) {
+            buf = parsedb::wcall(&bin.pkg, fip, header);
+        } else if let Some(arb) = parsedb::find_arbfield(&bin.pkg, want) {
+            // varbuf_add_arbfield.
+            if header {
+                buf.push_str(&arb.name);
+                buf.push_str(": ");
+                buf.push_str(&arb.value);
+                buf.push('\n');
             } else {
-                f.file_name.eq_ignore_ascii_case(want)
+                buf.push_str(&arb.value);
             }
-        });
-        let Some(f) = f else {
-            if single {
-                out.push('\n');
-            }
-            continue;
-        };
-        let value = bin.field_display(f);
-        if single {
-            out.push_str(&value);
-            out.push('\n');
-        } else {
-            out.push_str(&f.canon);
-            out.push_str(": ");
-            out.push_str(&value);
+        }
+        out.push_str(&buf);
+        if !header {
             out.push('\n');
         }
     }
@@ -2511,37 +2509,6 @@ fn is_blank(c: u8) -> bool {
     c == b' ' || c == b'\t'
 }
 
-fn is_c_space_char(c: char) -> bool {
-    c.is_ascii() && c_isspace(c as u8)
-}
-
-/// `pkg_name_is_illegal()` from parsehelp.c — package-name legality for
-/// the `Package` field (and dependency names).
-fn pkg_name_is_illegal(p: &str) -> Option<String> {
-    let b = p.as_bytes();
-    if b.is_empty() {
-        return Some("may not be empty string".into());
-    }
-    if !b[0].is_ascii_alphanumeric() {
-        return Some("must start with an alphanumeric character".into());
-    }
-    for &c in &b[1..] {
-        if !(c.is_ascii_alphanumeric() || matches!(c, b'-' | b'+' | b'.' | b'_')) {
-            return Some(format!(
-                "character '{}' not allowed (only letters, digits and characters '-+._')",
-                c as char
-            ));
-        }
-    }
-    None
-}
-
-/// A line starts a value continuation when its first char is c_isspace
-/// (a '\n' cannot appear inside a `split('\n')` element).
-fn starts_field_sep(s: &str) -> bool {
-    s.chars().next().is_some_and(is_c_space_char)
-}
-
 /// `parseversion()` from dpkg parsehelp.c — returns the inner diagnostic
 /// (without the `version '%s' has bad syntax:` wrapper).
 fn parseversion(s: &str) -> Result<DpkgVersion, String> {
@@ -2667,270 +2634,64 @@ fn dpkg_version_upstream(v: &DpkgVersion) -> String {
     v.version.clone()
 }
 
-/// Field names known to dpkg's `fieldinfos` table (binary control).
-const KNOWN_FIELDS: &[&str] = &[
-    "Package",
-    "Essential",
-    "Protected",
-    "Status",
-    "Priority",
-    "Section",
-    "Installed-Size",
-    "Origin",
-    "Maintainer",
-    "Bugs",
-    "Architecture",
-    "Multi-Arch",
-    "Source",
-    "Version",
-    "Config-Version",
-    "Replaces",
-    "Provides",
-    "Depends",
-    "Pre-Depends",
-    "Recommends",
-    "Suggests",
-    "Breaks",
-    "Conflicts",
-    "Enhances",
-    "Conffiles",
-    "Filename",
-    "Size",
-    "MD5sum",
-    "MSDOS-Filename",
-    "Description",
-    "Triggers-Pending",
-    "Triggers-Awaited",
-    "Recommended",
-    "Optional",
-    "Class",
-    "Revision",
-    "Package-Revision",
-    "Package_Revision",
-];
-
-const DEP_FIELDS: &[&str] = &[
-    "Replaces",
-    "Provides",
-    "Depends",
-    "Pre-Depends",
-    "Recommends",
-    "Suggests",
-    "Breaks",
-    "Conflicts",
-    "Enhances",
-];
-
-fn canonical_field(name: &str) -> Option<&'static str> {
-    KNOWN_FIELDS
-        .iter()
-        .find(|n| n.eq_ignore_ascii_case(name))
-        .copied()
-}
-
-/// Dependency fields validated per dpkg's f_dependency: each alternative's
-/// `(relation version)` is checked with parseversion.
-fn check_dependency_field(
-    canon: &str,
-    value: &str,
-    filename: &str,
-    lno: usize,
-    pkg: &str,
-) -> Result<(), DebToolError> {
-    for dep in value.split(',') {
-        for alt in dep.split('|') {
-            let alt = alt.trim();
-            if alt.is_empty() {
-                continue;
-            }
-            // Dependency name: first token up to whitespace or '('.
-            let name_end = alt
-                .find(|c: char| c.is_whitespace() || c == '(')
-                .unwrap_or(alt.len());
-            let depname = &alt[..name_end];
-            // Find "( relation version )" groups.
-            let mut rest = alt;
-            while let Some(open) = rest.find('(') {
-                let after = &rest[open + 1..];
-                let Some(close) = after.find(')') else {
-                    break;
-                };
-                let inner = after[..close].trim();
-                // Strip a leading relation operator.
-                let ver = inner
-                    .trim_start_matches("<<=")
-                    .trim_start_matches('=')
-                    .trim_start_matches(">>")
-                    .trim_start_matches('>')
-                    .trim_start_matches('<')
-                    .trim();
-                if !ver.is_empty() {
-                    if let Err(inner_msg) = parseversion(ver) {
-                        return Err(DebToolError::Control(format!(
-                            "parsing file '{filename}' near line {lno} package '{pkg}':\n \
-                             '{canon}' field, reference to '{depname}': \
-                             version '{ver}': {inner_msg}"
-                        )));
-                    }
-                }
-                rest = &after[close + 1..];
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Conffiles field validator (f_conffiles): every value line must start
-/// with a space; entries are ` /path [md5] [obsolete|remove-on-upgrade]`.
-fn check_conffiles_field(
-    canon: &str,
-    value: &str,
-    filename: &str,
-    lno: usize,
-    pkg: &str,
-) -> Result<(), DebToolError> {
-    for line in value.split('\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let mut chars = line.chars();
-        let c = chars.next().unwrap();
-        if c != ' ' {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {lno} package '{pkg}':\n \
-                 value for '{canon}' field has line starting with non-space '{c}'"
-            )));
-        }
-        let body = line[1..].trim_end();
-        if body.is_empty() {
-            continue;
-        }
-        // Last word may be a flag; the word before it may be an md5 hash.
-        let mut words: Vec<&str> = body.split_whitespace().collect();
-        while let Some(last) = words.last() {
-            if *last == "obsolete" || *last == "remove-on-upgrade" {
-                words.pop();
-                continue;
-            }
-            break;
-        }
-        if let Some(last) = words.last() {
-            if last.len() == 32 && last.bytes().all(|b| b.is_ascii_hexdigit()) {
-                words.pop();
-            }
-        }
-        let path = words.first().copied().unwrap_or("");
-        if !path.starts_with('/') || path.len() < 2 {
-            let shown = &line[..line.len().min(250)];
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {lno} package '{pkg}':\n \
-                 value for '{canon}' field has malformed line '{shown}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// One parsed control field.
-#[derive(Debug)]
-pub struct BinField {
-    /// Name as written in the file (first-seen spelling).
-    pub file_name: String,
-    /// dpkg-canonical name for known fields, else the file spelling.
-    pub canon: String,
-    /// Raw unfolded value (continuation lines keep leading whitespace).
-    pub value: String,
-    /// 1-based line where the value ends.
-    pub end_line: usize,
-    /// Whether this is a dpkg-known field.
-    pub known: bool,
-}
+// ---------------------------------------------------------------------------
+// ParsedBin — adapter over the faithful `parsedb` module port
+// ---------------------------------------------------------------------------
 
 /// A parsed binary-package control file (`parsedb` with
 /// `pdb_parse_binary | pdb_ignore_archives` semantics).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ParsedBin {
-    pub fields: Vec<BinField>,
-    /// Lowercased package name (`Package` field, normalized).
+    /// Structured parse result.
+    pub pkg: parsedb::ParsedPkg,
+    /// Lowercased package name ("" when absent — impossible on success).
     pub name: String,
-    /// Raw `Version` field value.
-    pub version_raw: String,
-    /// Parsed `Version` (None if absent).
+    /// Parsed `Version`.
     pub version: Option<DpkgVersion>,
-    /// Raw `Architecture` value.
+    /// `Architecture` name ("" when missing/empty).
     pub arch: String,
-    /// Raw `Multi-Arch` value.
+    /// `Multi-Arch` canonical name.
     pub multiarch: String,
     /// User-defined `Priority` value when not a known priority.
     pub priority_other: Option<String>,
-    /// Parse/verify warnings: (line, has-package-name, message).
-    pub warnings: Vec<(usize, bool, String)>,
-    /// Line number used for verify-time diagnostics.
-    pub verify_line: usize,
+    /// Parse/verify warnings in emission order.
+    pub warnings: Vec<parsedb::Warn>,
 }
 
 impl ParsedBin {
-    /// Field lookup (case-insensitive), returning the display value:
-    /// `Package` is lowercased, `Version` is normalized, others raw.
+    /// `-W`/`${Field}` resolution: fieldinfo writer (`fw_none`) or the raw
+    /// arbitrary-field value.
     pub fn value(&self, name: &str) -> Option<String> {
-        let canon = canonical_field(name);
-        for f in &self.fields {
-            if canon.is_some() {
-                if f.known && f.canon.eq_ignore_ascii_case(name) {
-                    return Some(self.field_display(f));
-                }
-            } else if f.file_name.eq_ignore_ascii_case(name) {
-                return Some(f.value.clone());
-            }
+        if let Some(fip) = parsedb::find_field_info(name) {
+            return Some(parsedb::wcall(&self.pkg, fip, false));
         }
-        // Unknown requested name: match any field by file spelling.
-        canon?;
-        None
+        parsedb::find_arbfield(&self.pkg, name).map(|a| a.value.clone())
     }
 
-    pub fn field_display(&self, f: &BinField) -> String {
-        if f.canon.eq_ignore_ascii_case("Package") {
-            self.name.clone()
-        } else if f.canon.eq_ignore_ascii_case("Version") {
-            self.version
-                .as_ref()
-                .map(dpkg_version_string)
-                .unwrap_or_else(|| f.value.clone())
-        } else {
-            f.value.clone()
-        }
-    }
-
-    fn raw_field(&self, canon: &str) -> Option<&BinField> {
-        self.fields
-            .iter()
-            .find(|f| f.canon.eq_ignore_ascii_case(canon))
-    }
-
-    /// First line of `Description` (synopsis).
+    /// `pkgbin_synopsis`: first line of `Description`, or the
+    /// `(no description available)` fallback.
     pub fn synopsis(&self) -> String {
-        self.raw_field("Description")
-            .map(|f| f.value.split('\n').next().unwrap_or("").to_string())
-            .unwrap_or_default()
+        let desc = self
+            .pkg
+            .description
+            .as_deref()
+            .unwrap_or("(no description available)");
+        desc.split('\n').next().unwrap_or_default().to_string()
     }
 
-    /// `pkgbin_name(pnaw_nonambig)`: name + `:arch` when Multi-Arch: same.
+    /// `pkgbin_name(pnaw_nonambig)`: `name:arch` when the arch qualifier
+    /// is needed (Multi-Arch: same, or a non-native non-`all` arch).
     pub fn qual_name(&self) -> String {
-        if self.multiarch == "same" && !self.arch.is_empty() {
-            format!("{}:{}", self.name, self.arch)
-        } else {
-            self.name.clone()
-        }
+        self.pkg.qual_name()
     }
 
     /// Source package name: `Source` up to first space, else package name.
     pub fn source_name(&self) -> String {
-        if let Some(f) = self.raw_field("Source") {
-            let v = f.value.trim();
-            if !v.is_empty() {
-                let end = v.find(' ').unwrap_or(v.len());
-                return v[..end].to_string();
-            }
+        if let Some(v) = &self.pkg.source {
+            // strcspn(source, " ") — no trimming; source is never empty
+            // (f_charfield stores only non-empty values).
+            let end = v.find(' ').unwrap_or(v.len());
+            return v[..end].to_string();
         }
         self.name.clone()
     }
@@ -2940,460 +2701,59 @@ impl ParsedBin {
     /// Returns `(version, raw_parens_text)`; `Err((inner, raw))` carries
     /// the parseversion diagnostic and the raw parens text for display.
     pub fn source_version_detail(&self) -> Result<(Option<DpkgVersion>, String), (String, String)> {
-        if let Some(f) = self.raw_field("Source") {
-            let v = f.value.trim();
+        if let Some(v) = &self.pkg.source {
+            // pkg_source_version: strchr(source, '('); the version text is
+            // everything up to the first ')' (or end of string).
             if let Some(open) = v.find('(') {
                 let after = &v[open + 1..];
-                if let Some(close) = after.find(')') {
-                    let inner = &after[..close];
-                    return match parseversion(inner) {
-                        Ok(dv) => Ok((Some(dv), inner.to_string())),
-                        Err(e) => Err((e, inner.to_string())),
-                    };
-                }
+                let inner = match after.find(')') {
+                    Some(close) => &after[..close],
+                    None => after,
+                };
+                return match parseversion(inner) {
+                    Ok(dv) => Ok((Some(dv), inner.to_string())),
+                    Err(e) => Err((e, inner.to_string())),
+                };
             }
         }
         Ok((self.version.clone(), String::new()))
     }
 }
 
-/// Diagnostic for the unterminated final line of a control file, mirroring
-/// the EOF branches of `parse_stanza()` in lib/dpkg/parse.c. `k`-style
-/// helpers reproduce the "consumed char leaves the parser at EOF" checks:
-/// a single remaining byte is consumed by `parse_getc()` and then
-/// `parse_at_eof()` is true.
-fn eof_line_error(line: &str, filename: &str, i: usize, bin: &ParsedBin) -> DebToolError {
-    let pkg = pkg_part(bin);
-    let err = |msg: String| {
-        DebToolError::Control(format!(
-            "parsing file '{filename}' near line {i}{pkg}:\n {msg}"
-        ))
-    };
-    let bytes = line.as_bytes();
-    // Field-name scan: stops at c_isspace or ':'.
-    let mut j = 0usize;
-    while j < bytes.len() && !c_isspace(bytes[j]) && bytes[j] != b':' {
-        j += 1;
-    }
-    if j == 0 {
-        // First char is ':' (c_isspace would have made it a continuation).
-        return err("empty field name".into());
-    }
-    if j == bytes.len() {
-        // Pure name running into EOF: the unterminated terminator is not
-        // counted, so the reported name loses its last byte.
-        let name_raw = &line[..j];
-        if name_raw.starts_with('-') {
-            return err(format!("field name '{name_raw}' cannot start with hyphen"));
-        }
-        let shown = String::from_utf8_lossy(&bytes[..j.saturating_sub(1)]);
-        return err(format!("end of file after field name '{shown}'"));
-    }
-    let name_raw = &line[..j];
-    if name_raw.starts_with('-') {
-        return err(format!("field name '{name_raw}' cannot start with hyphen"));
-    }
-    // Skip blanks before ':'; `k` lands on the first non-space byte.
-    let mut k = j;
-    while k < bytes.len() && c_isspace(bytes[k]) {
-        k += 1;
-    }
-    // The byte at k (or its absence) is consumed by parse_getc(); EOF
-    // follows when nothing or a single byte remains.
-    if k >= bytes.len() || k == bytes.len() - 1 {
-        return err(format!("end of file after field name '{name_raw}'"));
-    }
-    if bytes[k] != b':' {
-        return err(format!("field name '{name_raw}' must be followed by colon"));
-    }
-    // After ':': skip blanks; EOF-before-value when ≤1 byte remains.
-    let mut m = k + 1;
-    while m < bytes.len() && c_isspace(bytes[m]) {
-        m += 1;
-    }
-    if m >= bytes.len() || m == bytes.len() - 1 {
-        err(format!(
-            "end of file before value of field '{name_raw}' (missing final newline)"
-        ))
-    } else {
-        err(format!(
-            "end of file during value of field '{name_raw}' (missing final newline)"
-        ))
-    }
-}
-
 /// Parse a binary control file like `parsedb(pdb_parse_binary |
 /// pdb_ignore_archives)`. `filename` is used verbatim in diagnostics.
 pub fn parse_binary_control(text: &str, filename: &str) -> Result<ParsedBin, DebToolError> {
-    let mut bin = ParsedBin::default();
-    let lines: Vec<&str> = text.split('\n').collect();
-    // `split('\n')` on a trailing-newline file yields a phantom empty last
-    // element. `ps->lno` counts consumed '\n' characters; for content on
-    // line index i that equals i, and after a field completes it equals
-    // the index of its last line plus one. parse_stanza() counts the
-    // final field's '\n' twice when the file ends right after it
-    // (c == '\n' at stanza end).
-    let nl = text.bytes().filter(|&b| b == b'\n').count();
-    bin.verify_line = nl + usize::from(text.ends_with('\n') && !text.ends_with("\n\n"));
-    // Index of the unterminated last line when the file lacks a final
-    // newline; parse_stanza() reports EOF errors for it.
-    let eof_idx = if text.is_empty() || text.ends_with('\n') {
-        usize::MAX
-    } else {
-        lines.len() - 1
-    };
-    // Index of the last content line; consuming its terminating '\n' (or
-    // hitting EOF on an unterminated line) leaves the parser at end of
-    // file, which changes name-scanning diagnostics.
-    let last_idx = if text.is_empty() {
-        usize::MAX
-    } else if text.ends_with('\n') {
-        lines.len().saturating_sub(2)
-    } else {
-        lines.len() - 1
-    };
-
-    let mut i = 0usize;
-    // Skip leading blank lines (only truly empty lines — a whitespace-only
-    // line is a field-name error, not a separator).
-    while i < lines.len() && lines[i].is_empty() {
-        i += 1;
-    }
-    let mut seen_known: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_user: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    while i < lines.len() {
-        let line = lines[i];
-        // ps->lno while scanning line i equals i (one '\n' per prior line).
-        if line.is_empty() {
-            break; // stanza separator
-        }
-        if i == eof_idx {
-            // A lone trailing byte is consumed as the previous field's
-            // break character; the EOF check then ends the stanza, so the
-            // byte is silently ignored.
-            if line.len() == 1 {
-                break;
-            }
-            // Unterminated last line: parse_stanza() reports the EOF state
-            // reached while scanning it.
-            return Err(eof_line_error(line, filename, i, &bin));
-        }
-        if starts_field_sep(line) {
-            // Continuation without a field — dpkg reports empty field name.
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {i}{}:\n empty field name",
-                pkg_part(&bin)
-            )));
-        }
-        // Field name: up to c_isspace or ':'.
-        let bytes = line.as_bytes();
-        let mut j = 0usize;
-        while j < bytes.len() && !c_isspace(bytes[j]) && bytes[j] != b':' {
-            j += 1;
-        }
-        let name_raw = &line[..j];
-        if name_raw.is_empty() {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {i}{}:\n empty field name",
-                pkg_part(&bin)
-            )));
-        }
-        if name_raw.starts_with('-') {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {i}{}:\n \
-                 field name '{name_raw}' cannot start with hyphen",
-                pkg_part(&bin)
-            )));
-        }
-        // Skip c_isspace before ':' (a '\n' cannot appear inside a line).
-        let mut k = j;
-        while k < bytes.len() && c_isspace(bytes[k]) {
-            k += 1;
-        }
-        if k >= bytes.len() || bytes[k] != b':' {
-            if k < bytes.len() {
-                return Err(DebToolError::Control(format!(
-                    "parsing file '{filename}' near line {i}{}:\n \
-                     field name '{name_raw}' must be followed by colon",
-                    pkg_part(&bin)
-                )));
-            }
-            // Name followed only by blanks, no colon. If this is the last
-            // content line the terminating '\n' leaves the parser at EOF.
-            if i == last_idx {
-                return Err(DebToolError::Control(format!(
-                    "parsing file '{filename}' near line {i}{}:\n \
-                     end of file after field name '{name_raw}'",
-                    pkg_part(&bin)
-                )));
-            }
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {i}{}:\n \
-                 newline in field name '{name_raw}'",
-                pkg_part(&bin)
-            )));
-        }
-        // Skip c_isspace after ':' on the same line.
-        let mut vstart = k + 1;
-        while vstart < bytes.len() && c_isspace(bytes[vstart]) {
-            vstart += 1;
-        }
-        // A final `Field:` line leaves the parser at EOF right after the
-        // value-skip loop — "end of file before value".
-        if i == last_idx && vstart >= bytes.len() {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {i}{}:\n \
-                 end of file before value of field '{name_raw}' \
-                 (missing final newline)",
-                pkg_part(&bin)
-            )));
-        }
-        // Collect value: same-line remainder + verbatim continuation lines.
-        let mut value = String::new();
-        let mut end_line = i + 1;
-        let first_has_content = vstart < bytes.len();
-        if first_has_content {
-            value.push_str(&line[vstart..]);
-        } else {
-            value.push('\n');
-        }
-        i += 1;
-        while i < lines.len() {
-            let cl = lines[i];
-            if starts_field_sep(cl) {
-                if i == eof_idx {
-                    if cl.len() == 1 {
-                        // Lone trailing byte: consumed as the break char,
-                        // EOF ends the value and the stanza.
-                        break;
-                    }
-                    return Err(DebToolError::Control(format!(
-                        "parsing file '{filename}' near line {i}{}:\n \
-                         end of file during value of field '{name_raw}' \
-                         (missing final newline)",
-                        pkg_part(&bin)
-                    )));
-                }
-                if cl.chars().all(is_c_space_char) {
-                    // Whitespace-only continuation line: blank_line stays
-                    // set when its '\n' is reached.
-                    return Err(DebToolError::Control(format!(
-                        "parsing file '{filename}' near line {i}{}:\n \
-                         blank line in value of field '{name_raw}'",
-                        pkg_part(&bin)
-                    )));
-                }
-                value.push('\n');
-                value.push_str(cl);
-                end_line = i + 1;
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        // Trim trailing c_isspace (the final '\n' and trailing blanks).
-        while value.ends_with(is_c_space_char) {
-            value.pop();
-        }
-        if !first_has_content && value.starts_with('\n') && value.len() == 1 {
-            value.clear();
-        }
-        // If the first line was empty and there were no continuations the
-        // value is just "\n" → trimmed to empty already.
-
-        // Duplicate detection.
-        let canon = canonical_field(name_raw);
-        let known = canon.is_some();
-        let canon_name = canon.unwrap_or(name_raw).to_string();
-        let dup_key = name_raw.to_lowercase();
-        if known {
-            if !seen_known.insert(canon_name.to_lowercase()) {
-                return Err(DebToolError::Control(format!(
-                    "parsing file '{filename}' near line {end_line}{}:\n \
-                     duplicate value for '{canon_name}' field",
-                    pkg_part(&bin)
-                )));
-            }
-        } else {
-            if name_raw.len() < 2 {
-                return Err(DebToolError::Control(format!(
-                    "parsing file '{filename}' near line {end_line}{}:\n \
-                     user-defined field name '{name_raw}' too short",
-                    pkg_part(&bin)
-                )));
-            }
-            if !seen_user.insert(dup_key) {
-                return Err(DebToolError::Control(format!(
-                    "parsing file '{filename}' near line {end_line}{}:\n \
-                     duplicate value for user-defined field '{name_raw}'",
-                    pkg_part(&bin)
-                )));
-            }
-        }
-
-        // Field validators.
-        if canon_name.eq_ignore_ascii_case("Package") {
-            // f_name(): pkg_name_is_illegal() before the name is recorded,
-            // so diagnostics carry no `package '…'` part yet.
-            if let Some(reason) = pkg_name_is_illegal(&value) {
-                return Err(DebToolError::Control(format!(
-                    "parsing file '{filename}' near line {end_line}:\n \
-                     invalid package name in '{canon_name}' field: {reason}"
-                )));
-            }
-            bin.name = value.to_lowercase();
-        } else if canon_name.eq_ignore_ascii_case("Version") {
-            match parseversion(&value) {
-                Ok(v) => bin.version = Some(v),
-                Err(inner) => {
-                    let vshow: String = value.chars().take(250).collect();
-                    return Err(DebToolError::Control(format!(
-                        "parsing file '{filename}' near line {end_line}{}:\n \
-                         '{canon_name}' field value '{vshow}': {inner}",
-                        pkg_part(&bin)
-                    )));
-                }
-            }
-            bin.version_raw = value.clone();
-        } else if canon_name.eq_ignore_ascii_case("Architecture") {
-            bin.arch = value.clone();
-        } else if canon_name.eq_ignore_ascii_case("Multi-Arch") {
-            bin.multiarch = value.clone();
-        } else if canon_name.eq_ignore_ascii_case("Priority") {
-            let lv = value.to_lowercase();
-            if !["required", "important", "optional", "extra"].contains(&lv.as_str()) {
-                bin.priority_other = Some(value.clone());
-            }
-        } else if DEP_FIELDS
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(&canon_name))
-        {
-            check_dependency_field(&canon_name, &value, filename, end_line, &bin.qual_name())?;
-        } else if canon_name.eq_ignore_ascii_case("Conffiles") {
-            check_conffiles_field(&canon_name, &value, filename, end_line, &bin.qual_name())?;
-        }
-
-        bin.fields.push(BinField {
-            file_name: name_raw.to_string(),
-            canon: canon_name,
-            value,
-            end_line,
-            known,
-        });
-    }
-
-    // ---- verify phase (pkg_parse_verify subset for binary packages) ----
-    let vl = bin.verify_line;
-    let pkg_display = if bin.name.is_empty() {
+    let (pkg, warnings) = parsedb::parse_binary(text, filename).map_err(DebToolError::Control)?;
+    let name = pkg.name.clone().unwrap_or_default();
+    let arch = if matches!(
+        pkg.arch.ty,
+        parsedb::ArchType::None | parsedb::ArchType::Empty
+    ) {
         String::new()
     } else {
-        format!(" package '{}'", bin.qual_name())
+        pkg.arch.name.clone()
     };
-    // Package: must have.
-    let pkg_field = bin.raw_field("Package");
-    match pkg_field {
-        None => {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {vl}:\n missing 'Package' field"
-            )));
-        }
-        Some(f) if f.value.is_empty() => {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {vl}{}:\n \
-                 empty value for 'Package' field",
-                pkg_display
-            )));
-        }
-        _ => {}
-    }
-    // Description / Maintainer: ensure (warnings).
-    for field in ["Description", "Maintainer"] {
-        match bin.raw_field(field) {
-            None => {
-                bin.warnings
-                    .push((vl, !bin.name.is_empty(), format!("missing '{field}' field")))
-            }
-            Some(f) if f.value.is_empty() => bin.warnings.push((
-                vl,
-                !bin.name.is_empty(),
-                format!("empty value for '{field}' field"),
-            )),
-            _ => {}
-        }
-    }
-    // Version: must have.
-    match bin.raw_field("Version") {
-        None => {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {vl}{pkg_display}:\n \
-                 missing 'Version' field"
-            )));
-        }
-        Some(f) if f.value.is_empty() => {
-            return Err(DebToolError::Control(format!(
-                "parsing file '{filename}' near line {vl}{pkg_display}:\n \
-                 empty value for 'Version' field"
-            )));
-        }
-        _ => {}
-    }
-    // Architecture: warnings only.
-    match bin.raw_field("Architecture") {
-        None => bin.warnings.push((
-            vl,
-            !bin.name.is_empty(),
-            "missing 'Architecture' field".into(),
-        )),
-        Some(f) if f.value.is_empty() => bin.warnings.push((
-            vl,
-            !bin.name.is_empty(),
-            "empty value for 'Architecture' field".into(),
-        )),
-        _ => {}
-    }
-    // Multi-Arch: same requires a real architecture.
-    if bin.multiarch == "same" {
-        let arch_state = bin.raw_field("Architecture").map(|f| f.value.as_str());
-        match arch_state {
-            None | Some("") => {
-                return Err(DebToolError::Control(format!(
-                    "parsing file '{filename}' near line {vl}{pkg_display}:\n \
-                     package has 'Multi-Arch: same' field but is missing architecture"
-                )));
-            }
-            Some("all") => {
-                return Err(DebToolError::Control(format!(
-                    "parsing file '{filename}' near line {vl}{pkg_display}:\n \
-                     package has 'Multi-Arch: same' field but is architecture 'all'"
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok(bin)
-}
-
-/// ` package '{name}'` fragment for parse diagnostics (empty when the
-/// package name is not yet known).
-fn pkg_part(bin: &ParsedBin) -> String {
-    if bin.name.is_empty() {
-        String::new()
+    let multiarch = if (0..4).contains(&pkg.multiarch) {
+        parsedb::MULTIARCH_NAMES[pkg.multiarch as usize].to_string()
     } else {
-        format!(" package '{}'", bin.qual_name())
-    }
+        String::new()
+    };
+    Ok(ParsedBin {
+        version: pkg.version.clone(),
+        priority_other: pkg.otherpriority.clone(),
+        name,
+        arch,
+        multiarch,
+        warnings,
+        pkg,
+    })
 }
 
 /// Emit collected parse warnings to stderr; returns the count.
 pub fn emit_bin_warnings(bin: &ParsedBin, filename: &str) -> usize {
     let mut n = 0usize;
-    for (lno, has_pkg, msg) in &bin.warnings {
-        let pkg = if *has_pkg {
-            format!(" package '{}'", bin.qual_name())
-        } else {
-            String::new()
-        };
-        eprintln!("dpkg-deb: warning: parsing file '{filename}' near line {lno}{pkg}:\n {msg}");
+    for (lno, frag, body) in &bin.warnings {
+        eprintln!("dpkg-deb: warning: parsing file '{filename}' near line {lno}{frag}:\n {body}");
         n += 1;
     }
     n
