@@ -8,11 +8,11 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg-deb
 - **Description:** dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile ops, compression)
-- **Implementation:** Rust crate — 2 source file(s), ~3949 LOC
+- **Implementation:** Rust crate — 3 source file(s), ~4986 LOC
 - **Language:** rust · **Maturity:** Implemented
-- **Tests:** `tests/` present · **CI workflows:** 0
-- **Last commit:** feat: dpkg-deb 1.22.x parse_stanza/-I parity and operand handling (2026-12-15)
-- **Working tree:** 1 uncommitted change(s)
+- **Tests:** `tests/` present · **CI workflows:** 1
+- **Last commit:** fix(deb): strip ELF payload and repair changelog test (2026-12-20)
+- **Working tree:** clean
 
 ## Connection status
 
@@ -43,3 +43,7 @@ Fleet-wide rules (apply to every change in this repo):
 - Never commit secrets/keys/tokens — env vars or a secret manager only.
 - Component docs live in the GitHub Wiki; this file is generated status,
   not prose documentation.
+- SigmaOS ships Arch-derived and Debian-derived (trixie) tracks. For
+  Debian-edition work follow the readiness gates in `STATUS.md`
+  (§4.1/§4.1a): d-i preseed parity, `--dry-run`-first destructive ops,
+  lintian/piuparts gates, signed `InRelease`, snapshot pinning.
