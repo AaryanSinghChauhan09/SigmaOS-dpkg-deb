@@ -11,8 +11,8 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Implementation:** Rust — 4 source file(s), ~5376 LOC + 3 shell script(s), ~134 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** docs(skill): fill maintenance status fields with verified parity state (2026-12-21)
-- **Working tree:** clean
+- **Last commit:** docs(status): add generated What's-next block (maturity + milestone) (2026-12-21)
+- **Working tree:** 1 uncommitted change(s)
 
 ## Connection status
 
@@ -22,6 +22,15 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** dpkg-deb, sigmaos-dpkg-deb
 - **Depends on:** sigmaos-dpkg
+
+## What's next
+
+- **Declared maturity:** `Implemented`
+- **Next milestone:** fuzz-harden control parser; track upstream dpkg-deb semantic changes
+- **Test evidence:** cargo test; differential-tested vs dpkg-deb 1.22.6
+- Declared next milestone: fuzz-harden control parser; track upstream dpkg-deb semantic changes
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 
 ## AI agent rules for future development
 

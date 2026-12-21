@@ -19,18 +19,18 @@ Use this skill whenever modifying `SigmaOS-dpkg-deb` code, tests, manifests, or 
 | **Category** | Package Management |
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
-| **Tier** | Not recorded |
+| **Tier** | Tier 2 |
 | **Provides** | "dpkg-deb", "sigmaos-dpkg-deb" |
 | **Depends on** | "sigmaos-dpkg" |
 
 ## 2. Current Status
 
-- **Working State:** Not recorded
-- **Maturity:** Not recorded
-- **Test Evidence:** Not recorded
-- **Next Milestone:** Not recorded
-- **CI Workflows:** Not recorded
-- **Git State:** Not recorded
+- **Working State:** Faithful port of dpkg-deb 1.22.6 archive tool (ar/tar control, -b/-c/-I/-f/-e/-R/--fsys-tarfile)
+- **Maturity:** Production-ready for supported option surface
+- **Test Evidence:** 15 cargo tests + 312/312 differential cases byte-identical vs real dpkg-deb 1.22.6
+- **Next Milestone:** Track upstream dpkg changes; extend coverage if new options land
+- **CI Workflows:** .github/workflows/ci.yml
+- **Git State:** `main` @ 91a9260 clean, pushed
 
 ## 3. Rules & Guidelines
 
