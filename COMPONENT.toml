@@ -7,7 +7,7 @@ description = "dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X
 upstream = []
 
 [contract]
-provides = ["dpkg-deb", "sigmaos-dpkg-deb"]
+provides = ["sigmaos-dpkg-deb"]
 depends_on = ["sigmaos-dpkg"]
 
 [maturity]
