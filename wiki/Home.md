@@ -4,7 +4,7 @@ dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile op
 
 ## Overview
 
-`SigmaOS-dpkg-deb` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-dpkg-deb` — dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile ops, compression). It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
