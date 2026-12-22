@@ -8,8 +8,7 @@ upstream = []
 
 [contract]
 provides = ["sigmaos-dpkg-deb"]
-depends_on = ["sigmaos-dpkg"]
-
+depends_on = ["SigmaOS-dpkg"]
 [maturity]
 status = "Implemented"
 test_evidence = "cargo test; differential-tested vs dpkg-deb 1.22.6"
