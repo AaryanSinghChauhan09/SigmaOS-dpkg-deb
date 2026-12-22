@@ -11,7 +11,7 @@
 
 ## 2. Connections
 
-- **Provides:** `dpkg-deb`, `sigmaos-dpkg-deb`
+- **Provides:** `sigmaos-dpkg-deb`
 - **Depends On:** `sigmaos-dpkg`
 
 ## 3. AI Agent Rules & Competitor Parity
