@@ -3,7 +3,7 @@ name = "sigmaos-dpkg-deb"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "dpkg-deb(1)-compatible .deb archive build/inspect/extract tool"
+description = "dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile ops, compression)"
 
 [lib]
 name = "sigmaos_dpkg_deb"
