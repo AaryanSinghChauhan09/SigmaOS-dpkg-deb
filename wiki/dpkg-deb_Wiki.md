@@ -6,7 +6,7 @@ dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile op
 
 SigmaOS-dpkg-deb is a SigmaOS component. **Language:** rust · **Tier:** 2 · **Stability:** beta
 
-**Provides:** `dpkg-deb` `sigmaos-dpkg-deb`
+**Provides:** `sigmaos-dpkg-deb`
 
 **Depends on:** `sigmaos-dpkg`
 
