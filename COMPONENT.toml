@@ -8,7 +8,7 @@ license = "GPL-3.0-or-later"
 upstream = []
 
 [contract]
-provides = ["sigmaos-dpkg-deb"]
+provides = ["dpkg-deb", "sigmaos-dpkg-deb"]
 depends_on = ["SigmaOS-dpkg"]
 [maturity]
 status = "Implemented"
