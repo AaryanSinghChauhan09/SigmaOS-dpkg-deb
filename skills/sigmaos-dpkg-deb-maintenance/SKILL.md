@@ -20,8 +20,8 @@ Use this skill whenever modifying `SigmaOS-dpkg-deb` code, tests, manifests, or 
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
 | **Tier** | Tier 2 |
-| **Provides** | "dpkg-deb", "sigmaos-dpkg-deb" |
-| **Depends on** | "sigmaos-dpkg" |
+| **Provides** | "sigmaos-dpkg-deb" |
+| **Depends on** | "SigmaOS-dpkg" |
 
 ## 2. Current Status
 
