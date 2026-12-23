@@ -4,6 +4,7 @@ tier = 2
 stability = "beta"
 language = "rust"
 description = "dpkg-deb(1)-compatible .deb archive tool (-b/-c/-I/-f/-W/-e/-x/-X/-R, tarfile ops, compression)"
+license = "GPL-3.0-or-later"
 upstream = []
 
 [contract]
