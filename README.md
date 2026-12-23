@@ -19,5 +19,11 @@ installs as `sigmaos-dpkg-deb` in the crate bin name already, so it cannot colli
 `--debug`, `--output=DIR`, `--version=VER` (default `0.1.0-1` from
 `Cargo.toml`).
 
+## What's next
+
+- Declared next milestone: fuzz-harden control parser; track upstream dpkg-deb semantic changes
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
+
 ## See Also
 - [SigmaOS](https://github.com/AaryanSinghChauhan09/SigmaOS)
